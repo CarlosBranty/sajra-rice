@@ -3,7 +3,8 @@
 -- To turn it off by hand: rm ~/.config/hypr/hanami-enabled.lua
 --
 -- The binary: the installed package first (/usr/bin/hanami, or ~/.local/bin/hanami), else the development build in
--- ~/Projects/Roamies (named hanami, or roamies before the rename), else nothing is bound.
+-- ~/Projects/Roamies, else nothing is bound. Never a build from before the rename (roamies): it has another app id,
+-- so its single-instance lock doesn't see Hanami's and both would run side by side.
 
 local home = os.getenv("HOME")
 
@@ -18,7 +19,6 @@ for _, path in ipairs({
     "/usr/bin/hanami",
     home .. "/.local/bin/hanami",
     home .. "/Projects/Roamies/showcase/tauri/src-tauri/target/debug/hanami",
-    home .. "/Projects/Roamies/showcase/tauri/src-tauri/target/debug/roamies",
 }) do
     if exists(path) then bin = path; break end
 end
@@ -36,7 +36,9 @@ hl.bind("CTRL + ALT + D", hl.dsp.exec_cmd(bin .. " --dictate-end"), { release = 
 -- click beside it closes it
 hl.bind("CTRL + ALT + H", hl.dsp.global("shell:hanami"))
 
--- Start it at login. Hyprland doesn't read ~/.config/autostart, so it starts here
+-- Start it at login, here only. A session under systemd still runs ~/.config/autostart (its xdg-autostart
+-- generator), so install.sh removes Hanami's entry there (roamies.desktop, its Open at Login): with both, a second
+-- copy starts at login
 hl.on("hyprland.start", function()
     -- Hyprland always has layer-shell: said outright, so Hanami never takes X11 windows when the compositor is still
     -- too busy at login to answer its question (a tiled, blurred see-through window)

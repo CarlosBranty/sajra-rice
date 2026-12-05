@@ -507,6 +507,9 @@ st_hanami_enable() {
         x ln -s "$DOTS/$HANAMI_AEC" "$aec"
         note "Hanami: el micrófono con cancelación de eco aparece tras reiniciar PipeWire (systemctl --user restart pipewire) o la sesión; en Hanami → Voz → Dispositivos elige \"Microphone (echo cancelled)\"."
     fi
+    # hanami.lua starts it at login; its XDG autostart entry (Open at Login, or one left by a build from before the
+    # rename) would start a second copy, since systemd sessions run those too
+    x rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/roamies.desktop"
     # Hyprland reloads when a file it read is saved, not on a new link: ask it
     [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || x hyprctl reload
 }
