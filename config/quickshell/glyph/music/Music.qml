@@ -92,6 +92,24 @@ PanelWindow {
     Process { id: indexer; command: [root.bin + "musica-index"] }
     Process { id: remoteSync; command: [root.bin + "musica-remote", "sync"] }
     Process { id: spotSync; command: [root.bin + "musica-spotify", "sync"] }
+    // a play runs here, not detached, so what Spotify or spotifyd refused shows under the tabs for a while
+    property string spotErr: ""
+    Timer { id: spotErrClear; interval: 9000; onTriggered: root.spotErr = "" }
+    Process {
+        id: spotPlay
+        function go(args) {
+            root.spotErr = "";
+            command = [root.bin + "musica-spotify", "play"].concat(args);
+            running = false;
+            running = true;
+        }
+        stderr: StdioCollector { id: spotPlayErr }
+        onExited: code => {
+            if (code === 0) return;
+            root.spotErr = spotPlayErr.text.trim().split("\n").pop() || "Spotify didn't play";
+            spotErrClear.restart();
+        }
+    }
     readonly property string spotNote: {
         const e = spot.error;
         if (e === "not_logged_in" || (!spot.userId && !e)) return "not connected · ⚙ → spotify";
@@ -245,22 +263,23 @@ PanelWindow {
     function flip(g) { const f = Object.assign({}, fold); f[g.key] = !opened(g); fold = f; }
 
     // песни группы по порядку, с i-й — mpv перезапускается (musica lista), MPRIS-плеер приходит заново
-    // Spotify songs go to spotifyd (musica-spotify play): an album or playlist as its context, from the i-th song;
-    // loose ones (an artist, a list of ours) as up to 100 songs from it. A list of ours mixing both plays its files only
+    // Spotify songs go to spotifyd (musica-spotify play) always inside a context, the only way spotifyd takes them:
+    // an album or playlist from the i-th song; a loose one (an artist, a list of ours) inside its own album.
+    // A list of ours mixing both plays its files only
     function play(g, i) {
         const at = g.tracks[i]?.path ?? "";
         if (g.ctx && (isSpot(at) || g.whole))
-            return Quickshell.execDetached([bin + "musica-spotify", "play", "--context", g.ctx].concat(isSpot(at) ? ["--offset", at] : []));
+            return spotPlay.go(["--context", g.ctx].concat(isSpot(at) ? ["--offset", at] : []));
         const files = g.tracks.filter(t => !isSpot(t.path));
         if (!files.length)
-            return Quickshell.execDetached([bin + "musica-spotify", "play"].concat(g.tracks.slice(i).map(t => t.path)));
+            return g.tracks[i]?.albumUri ? spotPlay.go(["--context", g.tracks[i].albumUri, "--offset", at]) : spotPlay.go([at]);
         const from = Math.max(0, files.findIndex(t => t.path === at));
         Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "lista", String(from)].concat(files.map(t => t.path)));
     }
     function shuffleAll() {
         if (source === "local") return Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "aleatorio"]);
         if (source === "spotify")
-            return spot.userId && Quickshell.execDetached([bin + "musica-spotify", "play", "--shuffle", "--context", `spotify:user:${spot.userId}:collection`]);
+            return spot.userId && spotPlay.go(["--shuffle", "--context", `spotify:user:${spot.userId}:collection`]);
         const a = lib.map(t => t.path);
         for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
         if (a.length) Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "lista", "0"].concat(a));
@@ -462,6 +481,16 @@ PanelWindow {
                     opts: [["album", "albums"], ["artist", "artists"], ["folder", root.source === "spotify" ? "playlists" : "folders"], ["list", "lists"]]
                     value: root.mode
                     onPicked: v => root.mode = v
+                }
+
+                Lb {
+                    visible: !!root.spotErr && !root.settings
+                    x: 6
+                    width: parent.width - 12
+                    wrapMode: Text.Wrap
+                    px: 10
+                    color: Theme.accent
+                    text: root.spotErr
                 }
             }
 

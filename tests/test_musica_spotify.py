@@ -252,11 +252,44 @@ class Play(unittest.TestCase):
 
     def test_play_starts_on_the_spotifyd_device(self):
         api = FakeApi({
-            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph"}]},
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph", "is_active": True}]},
             ("PUT", "/me/player/play?device_id=d2"): (204, None),
         })
         ms.play(ms.Client(api, lambda: "tok"), "glyph", ms.play_body(context="spotify:album:a1"), start=lambda: self.fail("already running"))
         self.assertEqual(api.calls[-1][:3], ("PUT", API + "/me/player/play?device_id=d2", {"context_uri": "spotify:album:a1"}))
+
+    def test_an_idle_device_gets_the_session_before_the_play(self):
+        # spotifyd refuses a play while it isn't the active device ("Restriction violated")
+        api = FakeApi({
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph", "is_active": False}]},
+            ("PUT", "/me/player"): (204, None),
+            ("PUT", "/me/player/play?device_id=d2"): (204, None),
+        })
+        ms.play(ms.Client(api, lambda: "tok"), "glyph", ms.play_body(context="spotify:album:a1"), start=lambda: None, wait=0)
+        self.assertEqual([(m, u, b) for m, u, b, _ in api.calls if m == "PUT"], [
+            ("PUT", API + "/me/player", {"device_ids": ["d2"], "play": False}),
+            ("PUT", API + "/me/player/play?device_id=d2", {"context_uri": "spotify:album:a1"}),
+        ])
+
+    def test_an_active_device_is_told_to_play_straight_away(self):
+        api = FakeApi({
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph", "is_active": True}]},
+            ("PUT", "/me/player/play?device_id=d2"): (204, None),
+        })
+        ms.play(ms.Client(api, lambda: "tok"), "glyph", ms.play_body(context="spotify:album:a1"), start=lambda: None)
+        self.assertEqual([u for m, u, *_ in api.calls if m == "PUT"], [API + "/me/player/play?device_id=d2"])
+
+    def test_answers_that_are_not_json_count_as_empty(self):
+        # PUT /me/player/shuffle answers 200 with a bare id, not JSON
+        self.assertIsNone(ms.parse_body(b"3c2f1e"))
+        self.assertIsNone(ms.parse_body(b"  "))
+        self.assertEqual(ms.parse_body(b'{"a": 1}'), {"a": 1})
+
+    def test_a_refusal_says_what_spotify_said(self):
+        self.assertEqual(ms.play_error(ms.ApiError(403, "Player command failed: Restriction violated")),
+                         "Spotify refused to play: Player command failed: Restriction violated")
+        self.assertIn("Premium", ms.play_error(ms.ApiError(403, "Player command failed: Premium required")))
+        self.assertEqual(ms.play_error(ms.ApiError(0, "unreachable")), "play failed: unreachable")
 
     def test_play_starts_spotifyd_and_waits_for_its_device(self):
         seen = {"n": 0}
@@ -283,7 +316,7 @@ class Play(unittest.TestCase):
 
         def api(method, url, token=None, body=None, form=None):
             order.append(method)
-            return (200, {"devices": [{"id": "d2", "name": "glyph"}]}) if method == "GET" else (204, None)
+            return (200, {"devices": [{"id": "d2", "name": "glyph", "is_active": True}]}) if method == "GET" else (204, None)
         ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, started=lambda: order.append("stop"))
         self.assertEqual(order, ["GET", "PUT", "stop"])
 
@@ -310,7 +343,7 @@ class Play(unittest.TestCase):
 
     def test_shuffle_is_set_after_playback_starts(self):
         api = FakeApi({
-            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph"}]},
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph", "is_active": True}]},
             ("PUT", "/me/player/play?device_id=d2"): (204, None),
             ("PUT", "/me/player/shuffle?state=true&device_id=d2"): (204, None),
         })

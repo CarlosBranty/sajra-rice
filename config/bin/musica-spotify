@@ -99,15 +99,19 @@ def http(method, url, token=None, body=None, form=None):
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
-            raw = r.read()
-            return r.status, (json.loads(raw) if raw.strip() else None)
+            return r.status, parse_body(r.read())
     except urllib.error.HTTPError as e:
-        try:
-            return e.code, json.loads(e.read() or b"null")
-        except ValueError:
-            return e.code, None
+        return e.code, parse_body(e.read())
     except (urllib.error.URLError, OSError) as e:
         return 0, {"error": {"message": str(getattr(e, "reason", e))}}
+
+
+def parse_body(raw):
+    """JSON, or None for an empty body or one that isn't JSON (the player endpoints answer some calls with a bare id)."""
+    try:
+        return json.loads(raw) if raw and raw.strip() else None
+    except ValueError:
+        return None
 
 
 def error_message(res):
@@ -398,6 +402,10 @@ def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=1
     if not dev:
         sys.exit(f'the "{name}" player isn\'t on Spotify: is spotifyd signed in? musica-spotify player')
     q = urllib.parse.quote(dev["id"])
+    # spotifyd refuses a play while another device (or none) has the session: hand it over first
+    if not dev.get("is_active"):
+        api.call("PUT", "/me/player", {"device_ids": [dev["id"]], "play": False})
+        time.sleep(wait)
     try:
         api.call("PUT", f"/me/player/play?device_id={q}", body)
     except ApiError as e:
@@ -409,6 +417,12 @@ def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=1
     started()
     if shuffle:
         api.call("PUT", f"/me/player/shuffle?state=true&device_id={q}")
+
+
+def play_error(e):
+    if e.status == 403:
+        return f"Spotify refused to play: {e}"
+    return f"play failed: {e}"
 
 
 def stop_mpv():
@@ -434,9 +448,7 @@ def cmd_play(args):
     try:
         play(client(), device_name(), play_body(context, uris, offset), shuffle, started=stop_mpv)
     except ApiError as e:
-        if e.status == 403:
-            sys.exit(f"Spotify refused to play ({e}); playback needs Premium")
-        sys.exit(f"play failed: {e}")
+        sys.exit(play_error(e))
 
 
 SPOTIFYD_TEMPLATE = """# written by musica-spotify player (glyph music panel); edit freely
