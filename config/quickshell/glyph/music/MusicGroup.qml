@@ -15,11 +15,14 @@ Column {
     property bool open
     property string now          // путь играющего трека
     property var listed: ({})    // paths some list holds: a tick on their row
+    property var liked: ({})     // Spotify songs in Liked Songs, by URI: a heart on their row
     signal toggled
     signal picked(int i)         // индекс в g.tracks
     signal add(var paths, string what) // to a list: the picker opens
     signal drop(int i)           // in a list: take its i-th song out
     signal remove                // in a list: delete it
+    signal queued(string path)   // Spotify: play it next
+    signal hearted(string path, bool on) // Spotify: into Liked Songs, or out
 
     readonly property bool isList: g.list !== undefined
     property bool sure: false    // the bin was tapped once
@@ -137,12 +140,36 @@ Column {
                     : row.modelData.track ? String(row.modelData.track).padStart(2, "0") : "·" }
             }
             Text {
-                anchors { left: no.right; leftMargin: 8; right: pick.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                anchors { left: no.right; leftMargin: 8; right: spotBtns.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
                 text: row.modelData.title
                 font { family: Theme.ui; pixelSize: 14; weight: row.cur ? Font.DemiBold : Font.Normal }
                 color: row.cur ? Theme.ink : Theme.fg
+            }
+            // Spotify songs: the heart (Liked Songs) and play next
+            readonly property bool spot: String(modelData.path).startsWith("spotify:track:")
+            Row {
+                id: spotBtns
+                anchors { right: pick.left; rightMargin: 2; verticalCenter: parent.verticalCenter }
+                visible: row.spot
+                width: row.spot ? implicitWidth : 0
+                spacing: 2
+                MusicRowBtn {
+                    id: heart
+                    icon: on ? "\u{F02D1}" : "\u{F02D5}"
+                    on: !!root.liked[row.modelData.path]
+                    shown: rh.hovered
+                    cur: row.cur
+                    onClicked: root.hearted(row.modelData.path, !on)
+                }
+                MusicRowBtn {
+                    id: nextBtn
+                    icon: "\u{F0412}"
+                    shown: rh.hovered
+                    cur: row.cur
+                    onClicked: root.queued(row.modelData.path)
+                }
             }
             // + to a list, − out of this one; only under the pointer
             Item {
@@ -192,7 +219,7 @@ Column {
             // a tap on + or − is theirs: every handler here sees it, and the song would play too
             TapHandler {
                 onTapped: e => {
-                    if (pick.contains(pick.mapFromItem(row, e.position))) return;
+                    for (const b of [pick, heart, nextBtn]) if (b.visible && b.contains(b.mapFromItem(row, e.position))) return;
                     root.picked(Math.max(0, root.g.tracks.findIndex(t => t.path === row.modelData.path)));
                 }
             }

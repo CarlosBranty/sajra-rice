@@ -17,6 +17,9 @@ import qs.services
 // re-synced on open when older than 10 minutes. Its "playlists" tab shows Liked Songs and your playlists (someone else's
 // play as a whole: Spotify doesn't let personal apps read their songs). Songs are spotify: URIs, played on Soloist
 // (Spotify's own headless Spotify Connect player, run as the user service musica-soloist) through musica-spotify play
+// Two columns: left what plays (MusicNow: Spotify from musica-spotify now, polled while open, else the MPRIS player),
+// right the library. Spotify adds a heart and play-next on its songs, a device picker, the queue, and search over all
+// of Spotify above the library's own matches
 // ⚙ в шапке — настройки (MusicSettings): папка библиотеки и вход на сервер, вместо поиска и списка
 // Lists (the third tab): ~/.config/musica/playlists.json, { lists: [{ name, tracks: [path] }] }. A path is a file or a
 // server URL, so one list mixes both libraries; a song no longer in either shows by its file name. + on a song or an
@@ -24,7 +27,8 @@ import qs.services
 PanelWindow {
     id: root
 
-    readonly property real w: 372 // ширина панели, px макета
+    readonly property real w: 760 // ширина панели, px макета: two columns, what plays (MusicNow) and the library
+    readonly property real leftW: 330
     readonly property string bin: Quickshell.env("HOME") + "/.local/bin/"
 
     property bool open: false
@@ -92,6 +96,85 @@ PanelWindow {
     Process { id: indexer; command: [root.bin + "musica-index"] }
     Process { id: remoteSync; command: [root.bin + "musica-remote", "sync"] }
     Process { id: spotSync; command: [root.bin + "musica-spotify", "sync"] }
+    // --- Spotify, live: what plays (musica-spotify now, every 1.5 s while the panel is open: Soloist here costs
+    // ~0.1 s; on another device it goes through the Web API, so every 4 s), what plays next, the devices
+    property var spNow: ({ src: "none" })
+    property real spTick: Date.now()
+    readonly property real spPos: !spNow.uri ? 0 : Math.min(spNow.dur || 0, spNow.pos + (spNow.playing ? Math.max(0, spTick - spNow.at) * (spNow.speed || 1) : 0))
+    property var spQueue: []
+    property var spDevices: []
+    // Spotify on the card: when it plays, or nothing else plays and it has a song (mpv playing wins)
+    readonly property bool spOn: !!spNow.uri && (spNow.playing || !(pl?.isPlaying ?? false)) && !(mine && pl?.isPlaying)
+    readonly property var liked: {
+        const m = {};
+        const l = (spot.lists ?? []).find(x => String(x.uri).endsWith(":collection"));
+        for (const u of l?.tracks ?? []) m[u] = true;
+        return m;
+    }
+    Timer {
+        running: root.open && !!root.spot.userId
+        interval: root.spNow.src === "api" ? 4000 : 1500
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: if (!spNowProc.running) spNowProc.running = true
+    }
+    Timer { running: root.open && !!root.spNow.playing; interval: 250; repeat: true; onTriggered: root.spTick = Date.now() }
+    Process {
+        id: spNowProc
+        command: [root.bin + "musica-spotify", "now"]
+        stdout: StdioCollector {
+            onStreamFinished: try { const d = JSON.parse(text); root.spTick = Date.now(); if (d.src === "soloist") d.at = Math.min(d.at, Date.now()); root.spNow = d; } catch (e) {}
+        }
+    }
+    onSpNowChanged: if (spNow.uri !== spQueueFor && open) { spQueueFor = spNow.uri ?? ""; spQueueProc.running = true; }
+    property string spQueueFor: ""
+    Process {
+        id: spQueueProc
+        command: [root.bin + "musica-spotify", "queue"]
+        stdout: StdioCollector { onStreamFinished: try { root.spQueue = JSON.parse(text); } catch (e) {} }
+    }
+    Process {
+        id: spDevicesProc
+        command: [root.bin + "musica-spotify", "devices"]
+        stdout: StdioCollector { onStreamFinished: try { root.spDevices = JSON.parse(text); } catch (e) {} }
+    }
+    // a control, a heart, a device: one at a time in order; then what plays is read again (and the queue after a
+    // change of song or a song queued)
+    property var spPending: []
+    function spRun(args) { spPending = spPending.concat([args]); if (!spCmd.running) spNext(); }
+    function spNext() {
+        if (!spPending.length) return;
+        spCmd.command = [bin + "musica-spotify"].concat(spPending[0]);
+        spPending = spPending.slice(1);
+        spCmd.running = true;
+    }
+    Process {
+        id: spCmd
+        stderr: StdioCollector { id: spCmdErr }
+        onExited: code => {
+            if (code !== 0) { root.spotErr = spCmdErr.text.trim().split("\n").pop() || "Spotify didn't do it"; spotErrClear.restart(); }
+            if (String(command[1]) === "do" && command[2] === "queue" || command[1] === "transfer") spQueueProc.running = true;
+            if (!spNowProc.running) spNowProc.running = true;
+            root.spNext();
+        }
+    }
+    // --- Spotify search: all of Spotify, as you type (after a pause), above your own library's matches
+    property var spFound: null
+    Timer { id: spSearchWait; interval: 450; onTriggered: { spSearchProc.command = [root.bin + "musica-spotify", "search", root.q.trim()]; spSearchProc.running = true; } }
+    onQChanged: { spFound = null; if (source === "spotify" && spot.userId && q.trim().length >= 2) spSearchWait.restart(); else spSearchWait.stop(); }
+    Process {
+        id: spSearchProc
+        stdout: StdioCollector { onStreamFinished: try { root.spFound = JSON.parse(text); } catch (e) {} }
+    }
+    readonly property var spFoundGroups: {
+        if (!spFound || source !== "spotify" || !q.trim()) return [];
+        const g = [];
+        if (spFound.tracks?.length) g.push({ key: "found\nsongs", name: "Songs on Spotify", sub: "", art: spFound.tracks[0].art, tracks: spFound.tracks, dur: 0 });
+        for (const a of spFound.albums ?? []) g.push({ key: "found\n" + a.uri, name: a.name, sub: `album · ${a.sub}`, art: a.art, tracks: [], dur: 0, ctx: a.uri, whole: true });
+        for (const p of spFound.playlists ?? []) g.push({ key: "found\n" + p.uri, name: p.name, sub: `playlist · ${p.sub}`, art: p.art, tracks: [], dur: 0, ctx: p.uri, whole: true });
+        return g;
+    }
+
     // a play runs here, not detached, so what Spotify or its player refused shows under the tabs for a while
     property string spotErr: ""
     Timer { id: spotErrClear; interval: 9000; onTriggered: root.spotErr = "" }
@@ -242,7 +325,7 @@ PanelWindow {
     readonly property var shown: {
         const words = norm(q).split(/\s+/).filter(w => w);
         if (!words.length) return groups.map(g => ({ g, hits: g.tracks }));
-        const out = [];
+        const out = spFoundGroups.map(g => ({ g, hits: g.tracks }));
         for (const g of groups) {
             const head = norm(`${g.name} ${g.sub}`);
             const hits = g.tracks.filter(t => {
@@ -289,6 +372,7 @@ PanelWindow {
     readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.player
     readonly property bool mine: pl?.identity === "mpv"
     readonly property string now: {
+        if (spOn) return spNow.uri ?? "";
         const u = mine ? String(pl.metadata?.["xesam:url"] ?? "") : "";
         if (u.startsWith("file://")) return decodeURIComponent(u.slice(7));
         return /^https?:\/\//.test(u) ? u.split("?")[0] : ""; // поток с сервера: path в remote.json без токена
@@ -318,11 +402,31 @@ PanelWindow {
             Keys.onEscapePressed: root.adding ? root.adding = null : root.settings ? root.settings = false : root.close() // из настроек — назад к списку
             MouseArea { anchors.fill: parent; onClicked: if (!root.settings && !root.adding) search.forceActiveFocus() }
 
+            // what plays, big: left column
+            MusicNow {
+                id: nowCol
+                x: 18
+                width: root.leftW
+                anchors { top: parent.top; topMargin: 18; bottom: parent.bottom; bottomMargin: 14 }
+                pl: root.pl
+                plPos: root.pos
+                spot: root.spOn
+                sp: root.spNow
+                spPos: root.spPos
+                queue: root.spQueue
+                devices: root.spDevices
+                liked: root.liked
+                onSpDo: (action, arg) => root.spRun(["do", action].concat(arg ? [arg] : []))
+                onSpLike: (uri, on) => root.spRun([on ? "like" : "unlike", uri])
+                onSpTransfer: id => root.spRun(["transfer", id])
+                onDevicesWanted: spDevicesProc.running = true
+            }
+
             Column {
                 id: head
-                x: 18
+                x: root.leftW + 40
                 y: 18
-                width: parent.width - 36
+                width: parent.width - x - 18
                 spacing: 14
 
                 // шапка: заголовок, всё вперемешку, закрыть
@@ -341,72 +445,6 @@ PanelWindow {
                         MusicBtn { icon: "\u{F049D}"; onClicked: root.shuffleAll() }
                         MusicBtn { icon: "\u{F0493}"; on: root.settings; onClicked: root.settings = !root.settings }
                         MusicBtn { icon: "\u{F0156}"; onClicked: root.close() }
-                    }
-                }
-
-                // сейчас играет: обложка, трек, шкала Glyph (тап — перемотка), кнопки
-                Rectangle {
-                    visible: !!root.pl
-                    width: parent.width
-                    height: 178
-                    radius: Theme.corner(30)
-                    color: Theme.s2
-
-                    Art { id: nart; x: 14; y: 14; width: 64; height: 64; step: 3; url: root.pl?.trackArtUrl ?? "" }
-                    Column {
-                        anchors { left: nart.right; leftMargin: 14; right: parent.right; rightMargin: 16; verticalCenter: nart.verticalCenter }
-                        spacing: 2
-                        Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: root.pl?.trackTitle || "Nothing on"; font { family: Theme.ui; pixelSize: 16; weight: Font.DemiBold } color: Theme.fg }
-                        Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: root.pl?.trackArtist ?? ""; font { family: Theme.ui; pixelSize: 13 } color: Theme.grey }
-                        Lb { width: parent.width; elide: Text.ElideRight; px: 10; visible: !root.mine; text: root.pl?.identity ?? "" }
-                    }
-
-                    Item {
-                        id: bar
-                        x: 16
-                        y: 92
-                        width: parent.width - 32
-                        height: 26
-                        readonly property real len: root.pl?.length ?? 0
-                        Seg {
-                            anchors { left: parent.left; right: parent.right; top: parent.top }
-                            height: 5
-                            n: 28
-                            f: bar.len > 0 ? root.pos / bar.len : 0
-                        }
-                        Lb { anchors.bottom: parent.bottom; px: 10; text: Media.time(root.pos) }
-                        Lb { anchors { right: parent.right; bottom: parent.bottom } px: 10; text: bar.len > 0 ? Media.time(bar.len) : "" }
-                        TapHandler {
-                            enabled: root.pl?.canSeek ?? false
-                            onTapped: e => { root.pl.position = e.position.x / bar.width * bar.len; root.pos = root.pl.position; }
-                        }
-                        HoverHandler { cursorShape: root.pl?.canSeek ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                    }
-
-                    Item {
-                        x: 16
-                        y: 124
-                        width: parent.width - 32
-                        height: 44
-                        MusicBtn {
-                            anchors.verticalCenter: parent.verticalCenter
-                            visible: root.pl?.shuffleSupported ?? false
-                            size: 36
-                            icon: "\u{F049D}"
-                            on: root.pl?.shuffle ?? false
-                            onClicked: root.pl.shuffle = !root.pl.shuffle
-                        }
-                        Controls { anchors.centerIn: parent; size: 20; play: 44 }
-                        MusicBtn {
-                            anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-                            visible: root.pl?.loopSupported ?? false
-                            size: 36
-                            readonly property int st: root.pl?.loopState ?? MprisLoopState.None
-                            icon: st === MprisLoopState.Track ? "\u{F0458}" : "\u{F0456}"
-                            on: st !== MprisLoopState.None
-                            // нет → весь список → один трек → нет
-                            onClicked: root.pl.loopState = st === MprisLoopState.None ? MprisLoopState.Playlist : st === MprisLoopState.Playlist ? MprisLoopState.Track : MprisLoopState.None
-                        }
                     }
                 }
 
@@ -494,7 +532,7 @@ PanelWindow {
                 // off while the picker is open: its rows' handlers would still see a click on the card above them (a
                 // MouseArea there doesn't stop pointer handlers) and play the song under it
                 enabled: !root.adding
-                anchors { left: parent.left; leftMargin: 12; right: parent.right; rightMargin: 12; top: head.bottom; topMargin: 12; bottom: parent.bottom; bottomMargin: 14 }
+                anchors { left: head.left; leftMargin: -6; right: parent.right; rightMargin: 12; top: head.bottom; topMargin: 12; bottom: parent.bottom; bottomMargin: 14 }
                 clip: true
                 contentHeight: groupsCol.height
                 boundsBehavior: Flickable.StopAtBounds
@@ -512,6 +550,9 @@ PanelWindow {
                             hits: modelData.hits
                             now: root.now
                             listed: root.listed
+                            liked: root.liked
+                            onQueued: path => root.spRun(["do", "queue", path])
+                            onHearted: (path, on) => root.spRun([on ? "like" : "unlike", path])
                             open: root.opened(modelData.g)
                             onToggled: root.flip(modelData.g)
                             onPicked: i => root.play(modelData.g, i)
@@ -545,7 +586,7 @@ PanelWindow {
             MusicPick {
                 id: pick
                 visible: !!root.adding
-                anchors { left: parent.left; leftMargin: 12; right: parent.right; rightMargin: 12; bottom: parent.bottom; bottomMargin: 14 }
+                anchors { left: head.left; leftMargin: -6; right: parent.right; rightMargin: 12; bottom: parent.bottom; bottomMargin: 14 }
                 what: root.adding?.what ?? ""
                 paths: root.adding?.paths ?? []
                 lists: root.lists
@@ -558,7 +599,7 @@ PanelWindow {
             Flickable {
                 id: prefs
                 visible: root.settings
-                anchors { left: parent.left; leftMargin: 18; right: parent.right; rightMargin: 18; top: head.bottom; topMargin: 4; bottom: parent.bottom; bottomMargin: 14 }
+                anchors { left: head.left; right: parent.right; rightMargin: 18; top: head.bottom; topMargin: 4; bottom: parent.bottom; bottomMargin: 14 }
                 clip: true
                 contentHeight: form.height
                 boundsBehavior: Flickable.StopAtBounds
