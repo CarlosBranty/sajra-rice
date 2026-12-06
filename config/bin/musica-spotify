@@ -11,6 +11,15 @@
                                    fewer are left of the 90 a build lives)
   musica-spotify ctl ARGS...       control the player here: now --json, play, pause, next, prev, seek MS,
                                    volume N, shuffle on|off, repeat off|context|track, activate
+  musica-spotify now               what plays (Soloist here, else the device that has the session), as JSON
+  musica-spotify do ACTION [ARG]   toggle, play, pause, next, prev, seek MS, volume 0-100, shuffle on|off,
+                                   repeat off|context|track, queue URI: on Soloist here, else through the Web API
+  musica-spotify queue             what plays next, as JSON
+  musica-spotify search WORDS...   songs, albums and playlists on all of Spotify (10 of each), as JSON
+  musica-spotify like URI | unlike URI
+                                   save a song to Liked Songs or take it out (and the cached library with it)
+  musica-spotify devices           your Spotify Connect devices, as JSON
+  musica-spotify transfer ID       move playback to that device
   musica-spotify status            show the account, the library and the player
   musica-spotify logout            forget the tokens and empty the cached library
 
@@ -50,8 +59,8 @@ AUTH_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 PORT = 8989
 REDIRECT = f"http://127.0.0.1:{PORT}/callback"
-SCOPES = ("user-library-read playlist-read-private playlist-read-collaborative "
-          "user-read-playback-state user-modify-playback-state")
+SCOPES = ("user-library-read user-library-modify playlist-read-private playlist-read-collaborative "
+          "user-read-playback-state user-modify-playback-state user-read-currently-playing")
 
 CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "musica")
 CONF = os.path.join(CONF_DIR, "spotify.json")
@@ -589,6 +598,199 @@ def cmd_play(args):
         sys.exit(play_error(e))
 
 
+# --- what plays, and the panel's controls
+
+def cover(covers):
+    by = {c.get("size"): c.get("url") for c in covers or [] if c.get("url")}
+    return by.get("default") or by.get("large") or next(iter(by.values()), "")
+
+
+def now_from_soloist(d):
+    item = d.get("item") or {}
+    deco = item.get("decorations") or {}
+    parent = (deco.get("parent") or {}).get("entity") or {}
+    ctx = d.get("context") or {}
+    pos = d.get("position") or {}
+    opts = d.get("options") or {}
+    return {
+        "src": "soloist", "playing": d.get("status") == "playing", "uri": item.get("uri", ""),
+        "title": (deco.get("identity") or {}).get("name", ""),
+        "artist": ", ".join(((c.get("entity") or {}).get("decorations") or {}).get("identity", {}).get("name", "") for c in deco.get("creators") or []),
+        "album": ((parent.get("decorations") or {}).get("identity") or {}).get("name", ""), "albumUri": parent.get("uri", ""),
+        "art": cover((deco.get("visual_identity") or {}).get("cover")),
+        "ctx": ctx.get("uri", ""), "ctxName": ((ctx.get("decorations") or {}).get("identity") or {}).get("name", ""),
+        "pos": pos.get("position_ms", 0), "at": pos.get("timestamp_ms", 0), "speed": pos.get("speed", 0),
+        "dur": (deco.get("playback") or {}).get("duration_ms", 0),
+        "shuffle": bool(opts.get("shuffle")), "repeat": opts.get("repeat", "off"), "volume": d.get("volume", 0),
+        "device": DEVICE, "deviceId": "",
+    }
+
+
+def now_from_api(d, now_ms):
+    if not d or not d.get("item"):
+        return {"src": "none"}
+    t, dev = d["item"], d.get("device") or {}
+    album = t.get("album") or {}
+    return {
+        "src": "api", "playing": bool(d.get("is_playing")), "uri": t.get("uri", ""), "title": t.get("name", ""),
+        "artist": names(t.get("artists")), "album": album.get("name", ""), "albumUri": album.get("uri", ""),
+        "art": art(album.get("images")), "ctx": (d.get("context") or {}).get("uri", ""), "ctxName": "",
+        "pos": d.get("progress_ms") or 0, "at": now_ms, "speed": 1 if d.get("is_playing") else 0,
+        "dur": t.get("duration_ms") or 0, "shuffle": bool(d.get("shuffle_state")), "repeat": d.get("repeat_state", "off"),
+        "volume": dev.get("volume_percent") or 0, "device": dev.get("name", ""), "deviceId": dev.get("id") or "",
+    }
+
+
+URI = re.compile(r"spotify:(track|episode):[A-Za-z0-9]+")
+
+
+def check_action(action, arg):
+    ok = {
+        "toggle": arg is None, "play": arg is None, "pause": arg is None, "next": arg is None, "prev": arg is None,
+        "seek": arg is not None and arg.isdigit(),
+        "volume": arg is not None and arg.isdigit() and 0 <= int(arg) <= 100,
+        "shuffle": arg in ("on", "off"), "repeat": arg in ("off", "context", "track"),
+        "queue": arg is not None and bool(URI.fullmatch(arg)),
+    }
+    if not ok.get(action):
+        sys.exit(f"musica-spotify do: can't {action} {arg or ''}".strip())
+
+
+def do_action(action, arg, now, api, ctl):
+    check_action(action, arg)
+    if action == "toggle":
+        action = "pause" if now.get("playing") else "play"
+    if now.get("src") == "soloist":
+        word = {"queue": "add-to-queue"}.get(action, action)
+        return ctl([word] + ([arg] if arg is not None else []))
+    q = urllib.parse.quote(arg or "", safe="")
+    call = {
+        "play": ("PUT", "/me/player/play"), "pause": ("PUT", "/me/player/pause"),
+        "next": ("POST", "/me/player/next"), "prev": ("POST", "/me/player/previous"),
+        "seek": ("PUT", f"/me/player/seek?position_ms={q}"), "volume": ("PUT", f"/me/player/volume?volume_percent={q}"),
+        "shuffle": ("PUT", f"/me/player/shuffle?state={'true' if arg == 'on' else 'false'}"),
+        "repeat": ("PUT", f"/me/player/repeat?state={q}"), "queue": ("POST", f"/me/player/queue?uri={q}"),
+    }[action]
+    api.call(*call)
+
+
+def get_queue(api, limit=20):
+    out = []
+    for t in (api.get("/me/player/queue") or {}).get("queue") or []:
+        if playable(t):
+            out.append({"uri": t["uri"], "title": t.get("name", ""), "artist": names(t.get("artists")),
+                        "art": art((t.get("album") or {}).get("images")), "dur": int((t.get("duration_ms") or 0) / 1000 + 0.5)})
+    return out[:limit]
+
+
+def search(api, words):
+    q = urllib.parse.urlencode({"q": words, "type": "track,album,playlist", "limit": 10})
+    res = api.get("/search?" + q) or {}
+    items = lambda k: [x for x in (res.get(k) or {}).get("items") or [] if x and x.get("uri")]
+    return {
+        "tracks": [entry(t) for t in items("tracks") if playable(t)],
+        "albums": [{"uri": a["uri"], "name": a.get("name", ""), "sub": names(a.get("artists")), "art": art(a.get("images"))} for a in items("albums")],
+        "playlists": [{"uri": p["uri"], "name": p.get("name", ""), "sub": (p.get("owner") or {}).get("display_name", ""), "art": art(p.get("images"))} for p in items("playlists")],
+    }
+
+
+def like(api, lib, uri, on):
+    if not re.fullmatch(r"spotify:track:[A-Za-z0-9]+", uri or ""):
+        sys.exit(f"not a song: {uri}")
+    api.call("PUT" if on else "DELETE", "/me/library?uris=" + urllib.parse.quote(uri, safe=""))
+    lib = dict(lib)
+    lists = [dict(l) for l in lib.get("lists") or []]
+    liked = next((l for l in lists if str(l.get("uri", "")).endswith(":collection")), None)
+    if liked is not None:
+        rest = [u for u in liked.get("tracks") or [] if u != uri]
+        liked["tracks"] = [uri] + rest if on else rest
+    lib["lists"] = lists
+    if on and not any(t.get("path") == uri for t in lib.get("tracks") or []):
+        t = api.get("/tracks/" + uri.split(":")[-1])
+        if playable(t):
+            lib["tracks"] = list(lib.get("tracks") or []) + [entry(t)]
+    return lib
+
+
+def scope_hint(e):
+    if e.status in (401, 403) and "scope" in str(e).lower():
+        return "Spotify needs a new permission for this: ⚙ → spotify → disconnect, then connect again"
+    return str(e)
+
+
+def get_devices(api):
+    return [{"id": d["id"], "name": d.get("name", ""), "type": d.get("type", ""), "active": bool(d.get("is_active"))}
+            for d in (api.get("/me/player/devices") or {}).get("devices") or [] if d.get("id")]
+
+
+def transfer(api, device_id):
+    api.call("PUT", "/me/player", {"device_ids": [device_id], "play": True})
+
+
+def current_now():
+    paths = SoloistPaths()
+    if os.path.exists(paths.bin):
+        try:
+            r = subprocess.run(ctl_argv(paths, ["now", "--json"]), capture_output=True, text=True, timeout=5)
+            d = json.loads(r.stdout) if r.returncode == 0 else None
+            if d and d.get("is_active") and d.get("item"):
+                return now_from_soloist(d)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    if not read_json(CONF):
+        return {"src": "none"}
+    try:
+        return now_from_api(client().get("/me/player"), int(time.time() * 1000))
+    except ApiError as e:
+        return {"src": "none", "error": str(e)}
+
+
+def api_or_exit(fn):
+    try:
+        return fn()
+    except ApiError as e:
+        sys.exit(scope_hint(e))
+
+
+def cmd_now(_args):
+    print(json.dumps(current_now(), ensure_ascii=False))
+
+
+def cmd_do(args):
+    if not args:
+        sys.exit("usage: musica-spotify do ACTION [ARG]")
+    paths = SoloistPaths()
+    ctl = lambda a: subprocess.run(ctl_argv(paths, a), stdout=subprocess.DEVNULL).returncode == 0 or sys.exit(f"soloist ctl {' '.join(a)} failed")
+    api_or_exit(lambda: do_action(args[0], args[1] if len(args) > 1 else None, current_now(), client(), ctl))
+
+
+def cmd_queue(_args):
+    print(json.dumps(api_or_exit(lambda: get_queue(client())), ensure_ascii=False))
+
+
+def cmd_search(args):
+    words = " ".join(args).strip()
+    if not words:
+        sys.exit("usage: musica-spotify search WORDS...")
+    print(json.dumps(api_or_exit(lambda: search(client(), words)), ensure_ascii=False))
+
+
+def cmd_like(args, on=True):
+    if len(args) != 1:
+        sys.exit("usage: musica-spotify like|unlike URI")
+    write_json(OUT, api_or_exit(lambda: like(client(), read_json(OUT) or {}, args[0], on)))
+
+
+def cmd_devices(_args):
+    print(json.dumps(api_or_exit(lambda: get_devices(client())), ensure_ascii=False))
+
+
+def cmd_transfer(args):
+    if len(args) != 1:
+        sys.exit("usage: musica-spotify transfer DEVICE_ID")
+    api_or_exit(lambda: transfer(client(), args[0]))
+
+
 def cmd_soloist_update(args):
     paths = SoloistPaths()
     try:
@@ -643,7 +845,9 @@ def cmd_logout(_args):
 
 def main():
     cmds = {"login": cmd_login, "sync": cmd_sync, "play": cmd_play, "status": cmd_status, "logout": cmd_logout,
-            "soloist-key": cmd_soloist_key, "soloist-update": cmd_soloist_update, "ctl": cmd_ctl}
+            "soloist-key": cmd_soloist_key, "soloist-update": cmd_soloist_update, "ctl": cmd_ctl,
+            "now": cmd_now, "do": cmd_do, "queue": cmd_queue, "search": cmd_search, "like": cmd_like,
+            "unlike": lambda a: cmd_like(a, False), "devices": cmd_devices, "transfer": cmd_transfer}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)

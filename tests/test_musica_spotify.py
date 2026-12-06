@@ -446,5 +446,134 @@ class Soloist(unittest.TestCase):
         self.assertEqual(ms.ctl_argv(self.paths, ["now", "--json"]), [self.paths.bin, "ctl", "-D", self.paths.data, "now", "--json"])
 
 
+SOLOIST_NOW = {"type": "playback_state", "status": "playing", "item": {"uri": "spotify:track:t1", "entity_type": "track", "decorations": {
+    "identity": {"name": "Song 1"}, "visual_identity": {"cover": [{"url": "https://i/s", "size": "small"}, {"url": "https://i/d", "size": "default"}, {"url": "https://i/l", "size": "large"}]},
+    "parent": {"entity": {"uri": "spotify:album:a1", "entity_type": "album", "decorations": {"identity": {"name": "Album a1"}}}},
+    "creators": [{"entity": {"decorations": {"identity": {"name": "Artist"}}}}, {"entity": {"decorations": {"identity": {"name": "Guest"}}}}],
+    "playback": {"duration_ms": 194229}}},
+    "context": {"uri": "spotify:playlist:p1", "decorations": {"identity": {"name": "Mine"}}},
+    "position": {"position_ms": 114719, "timestamp_ms": 1796519309735, "speed": 1}, "volume": 100, "is_active": True,
+    "options": {"shuffle": True, "repeat": "off"}}
+
+API_NOW = {"is_playing": False, "progress_ms": 5000, "shuffle_state": False, "repeat_state": "context",
+           "device": {"id": "ph", "name": "Phone", "volume_percent": 40},
+           "context": {"uri": "spotify:album:a1"}, "item": track(1)}
+
+
+class Now(unittest.TestCase):
+    """What plays, the same shape whether it comes from Soloist here or from another device through the Web API."""
+
+    def test_from_soloist(self):
+        self.assertEqual(ms.now_from_soloist(SOLOIST_NOW), {
+            "src": "soloist", "playing": True, "uri": "spotify:track:t1", "title": "Song 1", "artist": "Artist, Guest",
+            "album": "Album a1", "albumUri": "spotify:album:a1", "art": "https://i/d", "ctx": "spotify:playlist:p1", "ctxName": "Mine",
+            "pos": 114719, "at": 1796519309735, "speed": 1, "dur": 194229, "shuffle": True, "repeat": "off", "volume": 100,
+            "device": "glyph", "deviceId": ""})
+
+    def test_from_another_device(self):
+        self.assertEqual(ms.now_from_api(API_NOW, now_ms=1000), {
+            "src": "api", "playing": False, "uri": "spotify:track:t1", "title": "Song 1", "artist": "Artist, Guest",
+            "album": "Album a1", "albumUri": "spotify:album:a1", "art": "https://i/300", "ctx": "spotify:album:a1", "ctxName": "",
+            "pos": 5000, "at": 1000, "speed": 0, "dur": 61500, "shuffle": False, "repeat": "context", "volume": 40,
+            "device": "Phone", "deviceId": "ph"})
+
+    def test_nothing_anywhere(self):
+        self.assertEqual(ms.now_from_api(None, now_ms=1), {"src": "none"})
+
+
+class Do(unittest.TestCase):
+    """Controls go to Soloist here when it has the session, else to the device that has it through the Web API."""
+
+    def run_do(self, action, arg, now):
+        api, ctl = FakeApi({}), []
+        api.routes.update({(m, p): (204, None) for m, p in [
+            ("PUT", "/me/player/pause"), ("PUT", "/me/player/play"), ("POST", "/me/player/next"), ("POST", "/me/player/previous"),
+            ("PUT", "/me/player/seek?position_ms=30000"), ("PUT", "/me/player/volume?volume_percent=55"),
+            ("PUT", "/me/player/shuffle?state=true"), ("PUT", "/me/player/repeat?state=track"),
+            ("POST", "/me/player/queue?uri=spotify%3Atrack%3At9")]})
+        ms.do_action(action, arg, now, ms.Client(api, lambda: "tok"), ctl.append)
+        return [(m, u[len(API):]) for m, u, *_ in api.calls], ctl
+
+    def test_here_on_soloist(self):
+        here = {"src": "soloist", "playing": True}
+        self.assertEqual(self.run_do("toggle", None, here), ([], [["pause"]]))
+        self.assertEqual(self.run_do("toggle", None, {**here, "playing": False}), ([], [["play"]]))
+        self.assertEqual(self.run_do("next", None, here), ([], [["next"]]))
+        self.assertEqual(self.run_do("prev", None, here), ([], [["prev"]]))
+        self.assertEqual(self.run_do("seek", "30000", here), ([], [["seek", "30000"]]))
+        self.assertEqual(self.run_do("volume", "55", here), ([], [["volume", "55"]]))
+        self.assertEqual(self.run_do("shuffle", "on", here), ([], [["shuffle", "on"]]))
+        self.assertEqual(self.run_do("repeat", "track", here), ([], [["repeat", "track"]]))
+        self.assertEqual(self.run_do("queue", "spotify:track:t9", here), ([], [["add-to-queue", "spotify:track:t9"]]))
+
+    def test_on_another_device_through_the_web_api(self):
+        there = {"src": "api", "playing": True}
+        self.assertEqual(self.run_do("toggle", None, there)[0], [("PUT", "/me/player/pause")])
+        self.assertEqual(self.run_do("toggle", None, {**there, "playing": False})[0], [("PUT", "/me/player/play")])
+        self.assertEqual(self.run_do("next", None, there)[0], [("POST", "/me/player/next")])
+        self.assertEqual(self.run_do("prev", None, there)[0], [("POST", "/me/player/previous")])
+        self.assertEqual(self.run_do("seek", "30000", there)[0], [("PUT", "/me/player/seek?position_ms=30000")])
+        self.assertEqual(self.run_do("volume", "55", there)[0], [("PUT", "/me/player/volume?volume_percent=55")])
+        self.assertEqual(self.run_do("shuffle", "on", there)[0], [("PUT", "/me/player/shuffle?state=true")])
+        self.assertEqual(self.run_do("repeat", "track", there)[0], [("PUT", "/me/player/repeat?state=track")])
+        self.assertEqual(self.run_do("queue", "spotify:track:t9", there)[0], [("POST", "/me/player/queue?uri=spotify%3Atrack%3At9")])
+
+    def test_bad_arguments_are_refused_before_anything_is_sent(self):
+        for action, arg in [("seek", "x"), ("volume", "150"), ("shuffle", "maybe"), ("repeat", "all"), ("queue", "https://evil"), ("dance", None)]:
+            with self.assertRaises(SystemExit):
+                self.run_do(action, arg, {"src": "soloist", "playing": True})
+
+
+class Extras(unittest.TestCase):
+    def test_queue_lists_whats_next(self):
+        api = FakeApi({"/me/player/queue": {"currently_playing": track(1), "queue": [track(2, album="a2"), {"type": "episode", "uri": "spotify:episode:e", "name": "Ep"}]}})
+        self.assertEqual(ms.get_queue(ms.Client(api, lambda: "tok")), [
+            {"uri": "spotify:track:t2", "title": "Song 2", "artist": "Artist, Guest", "art": "https://i/300", "dur": 62}])
+
+    def test_search_finds_songs_albums_and_playlists_on_all_spotify(self):
+        api = FakeApi({"/search?q=lo+fi&type=track%2Calbum%2Cplaylist&limit=10": {
+            "tracks": {"items": [track(7, album="a7")]},
+            "albums": {"items": [{"uri": "spotify:album:a8", "name": "Eight", "artists": [{"name": "Band"}], "images": [{"url": "https://i/a8", "width": 300}]}]},
+            "playlists": {"items": [None, {"uri": "spotify:playlist:p9", "name": "Nine", "owner": {"display_name": "DJ"}, "images": []}]},
+        }})
+        r = ms.search(ms.Client(api, lambda: "tok"), "lo fi")
+        self.assertEqual([t["path"] for t in r["tracks"]], ["spotify:track:t7"])
+        self.assertEqual(r["tracks"][0]["albumUri"], "spotify:album:a7")
+        self.assertEqual(r["albums"], [{"uri": "spotify:album:a8", "name": "Eight", "sub": "Band", "art": "https://i/a8"}])
+        self.assertEqual(r["playlists"], [{"uri": "spotify:playlist:p9", "name": "Nine", "sub": "DJ", "art": ""}])
+
+    def test_like_saves_to_the_library_and_puts_the_song_first_in_liked_songs(self):
+        api = FakeApi({("PUT", "/me/library?uris=spotify%3Atrack%3At7"): (200, None), "/tracks/t7": track(7, album="a7")})
+        lib = {"userId": "u1", "tracks": [{"id": "t1", "path": "spotify:track:t1"}],
+               "lists": [{"name": "Liked Songs", "uri": "spotify:user:u1:collection", "tracks": ["spotify:track:t1"]}, {"name": "Mine", "tracks": []}]}
+        lib = ms.like(ms.Client(api, lambda: "tok"), lib, "spotify:track:t7", True)
+        self.assertEqual(lib["lists"][0]["tracks"], ["spotify:track:t7", "spotify:track:t1"])
+        self.assertEqual([t["id"] for t in lib["tracks"]], ["t1", "t7"])
+        api.routes[("DELETE", "/me/library?uris=spotify%3Atrack%3At1")] = (200, None)
+        lib = ms.like(ms.Client(api, lambda: "tok"), lib, "spotify:track:t1", False)
+        self.assertEqual(lib["lists"][0]["tracks"], ["spotify:track:t7"])
+
+    def test_like_needs_the_new_permission(self):
+        api = FakeApi({("PUT", "/me/library?uris=spotify%3Atrack%3At7"): (403, {"error": {"status": 403, "message": "Insufficient client scope"}})})
+        with self.assertRaises(ms.ApiError) as e:
+            ms.like(ms.Client(api, lambda: "tok"), {"lists": []}, "spotify:track:t7", True)
+        self.assertIn("connect again", ms.scope_hint(e.exception))
+
+    def test_devices_and_transfer(self):
+        api = FakeApi({"/me/player/devices": {"devices": [{"id": "d1", "name": "glyph", "type": "Computer", "is_active": True, "volume_percent": 80},
+                                                          {"id": "d2", "name": "Phone", "type": "Smartphone", "is_active": False, "volume_percent": None}]},
+                       ("PUT", "/me/player"): (204, None)})
+        c = ms.Client(api, lambda: "tok")
+        self.assertEqual(ms.get_devices(c), [{"id": "d1", "name": "glyph", "type": "Computer", "active": True},
+                                             {"id": "d2", "name": "Phone", "type": "Smartphone", "active": False}])
+        ms.transfer(c, "d2")
+        self.assertEqual(api.calls[-1][:3], ("PUT", API + "/me/player", {"device_ids": ["d2"], "play": True}))
+
+    def test_sign_in_asks_for_saving_songs_and_reading_the_queue(self):
+        scopes = urllib.parse.parse_qs(urllib.parse.urlparse(ms.authorize_url("c", "x", "s")).query)["scope"][0].split()
+        self.assertIn("user-library-modify", scopes)
+        self.assertIn("user-read-currently-playing", scopes)
+
+
 if __name__ == "__main__":
     unittest.main()
