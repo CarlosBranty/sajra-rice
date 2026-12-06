@@ -17,18 +17,19 @@ import qs.services
 // re-synced on open when older than 10 minutes. Its "playlists" tab shows Liked Songs and your playlists (someone else's
 // play as a whole: Spotify doesn't let personal apps read their songs). Songs are spotify: URIs, played on Soloist
 // (Spotify's own headless Spotify Connect player, run as the user service musica-soloist) through musica-spotify play
-// Two columns: left what plays (MusicNow: Spotify from musica-spotify now, polled while open, else the MPRIS player),
-// right the library. Spotify adds a heart and play-next on its songs, a device picker, the queue, and search over all
-// of Spotify above the library's own matches
-// ⚙ в шапке — настройки (MusicSettings): папка библиотеки и вход на сервер, вместо поиска и списка
+// Laid out like Spotify: search on top, the library down the left (MusicLibRow), in the middle what is open (an album,
+// artist, playlist or list with its songs, MusicTrack), the search results or the queue, and along the bottom what plays
+// (MusicBar: Spotify from musica-spotify now, polled while open, else the MPRIS player). Spotify adds a heart and
+// play-next on its songs, a device picker, the queue, and search over all of Spotify above the library's own matches
+// ⚙ в шапке — настройки (MusicSettings): папка библиотеки и вход на сервер, вместо открытого в середине
 // Lists (the third tab): ~/.config/musica/playlists.json, { lists: [{ name, tracks: [path] }] }. A path is a file or a
 // server URL, so one list mixes both libraries; a song no longer in either shows by its file name. + on a song or an
 // album opens the picker (MusicPick); in a list, − takes a song out and the bin deletes the list
 PanelWindow {
     id: root
 
-    readonly property real w: 760 // ширина панели, px макета: two columns, what plays (MusicNow) and the library
-    readonly property real leftW: 330
+    readonly property real w: 760 // ширина панели, px макета
+    readonly property real sideW: 220 // the library column
     readonly property string bin: Quickshell.env("HOME") + "/.local/bin/"
 
     property bool open: false
@@ -37,7 +38,7 @@ PanelWindow {
     property bool settings: false
     onSettingsChanged: if (!settings) search.forceActiveFocus(); else panel.forceActiveFocus()
     onOpenChanged: if (open) {
-        settings = false; adding = null; indexer.running = true; remoteSync.running = true; listsFile.reload(); search.forceActiveFocus();
+        settings = false; adding = null; queueOpen = false; indexer.running = true; remoteSync.running = true; listsFile.reload(); search.forceActiveFocus();
         // the whole library is many requests and Spotify limits personal apps: not on every open
         // a failed sync (offline) tries again; a signed-out or expired one waits for ⚙
         if (spot.userId && spot.error !== "login_expired" && spot.error !== "not_logged_in" && Date.now() / 1000 - (spot.synced ?? 0) > 600) spotSync.running = true;
@@ -267,7 +268,8 @@ PanelWindow {
 
     property string mode: "album" // album | artist | folder | list
     property string q: ""
-    property var fold: ({})       // ключ группы → развёрнута ли (если трогали руками)
+    onQChanged: if (q) queueOpen = false
+    property bool queueOpen: false // the queue in the middle, from the playing bar
 
     function norm(s) { return String(s ?? "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, ""); }
 
@@ -347,12 +349,69 @@ PanelWindow {
         return spFoundGroups.length ? `${count + spFoundGroups.filter(g => g.whole).length} found on spotify` : `${count} found`;
     }
 
-    function opened(g) {
-        if (q) return true;
-        if (fold[g.key] !== undefined) return fold[g.key];
-        return groups.length <= 3 || g.tracks.some(t => t.path === now);
+    // what is open in the middle: the one picked in the library column, else (nothing picked yet, or gone after a
+    // change of source or tab) the first
+    property string selKey: ""
+    readonly property var sel: groups.find(g => g.key === selKey) ?? groups[0] ?? null
+    function openGroup(g) { selKey = g.key; queueOpen = false; settings = false; search.text = ""; }
+    property bool sure: false     // a list's bin was tapped once
+    onSureChanged: if (sure) unsure.restart()
+    onSelChanged: sure = false
+    Timer { id: unsure; interval: 2500; onTriggered: root.sure = false }
+
+    // what a group is, by its key (see groups): a word for its label
+    function kindOf(g) {
+        const k = g.key;
+        if (k.startsWith("list\n")) return "list";
+        if (k.startsWith("spotify\n")) return "playlist";
+        if (k.startsWith("@")) return "artist";
+        if (k.startsWith("/")) return "folder";
+        if (k.startsWith("found\n")) return g.sub.split(" · ")[0] || "songs";
+        return "album";
     }
-    function flip(g) { const f = Object.assign({}, fold); f[g.key] = !opened(g); fold = f; }
+    function songs(n) { return `${n} ${n === 1 ? "song" : "songs"}`; }
+    // its line in the library column
+    function lineOf(g) {
+        const k = kindOf(g);
+        if (k === "playlist") return g.whole ? "followed playlist" : `playlist · ${songs(g.tracks.length)}`;
+        if (k === "list") return `list · ${songs(g.tracks.length)}`;
+        if (k === "folder") return g.sub ? `folder · ${g.sub}` : "folder";
+        return g.sub ? `${k} · ${g.sub}` : k;
+    }
+    // its line under the name when open
+    function aboutOf(g) {
+        const a = [];
+        if (g.sub && !g.key.startsWith("found\n")) a.push(g.sub);
+        if (g.whole) a.push("plays as a whole");
+        else a.push(songs(g.tracks.length));
+        if (g.dur >= 60) a.push(`${Math.round(g.dur / 60)} min`);
+        return a.join(" · ");
+    }
+    // the group of what plays: its name in the accent (a playlist that plays as a whole, by its context)
+    function isLive(g) { return g.tracks.some(t => t.path === now) || (spOn && !!g.ctx && g.ctx === spNow.ctx); }
+    function fileUrl(p) {
+        if (!p) return "";
+        return /^https?:\/\//.test(p) ? p : "file://" + p.split("/").map(encodeURIComponent).join("/");
+    }
+
+    // search, laid out: Spotify's own results by kind, then the library's matches
+    readonly property var foundSongs: spFoundGroups.find(g => g.key === "found\nsongs") ?? null
+    readonly property var foundArtists: spFoundGroups.filter(g => g.whole && g.sub === "artist")
+    readonly property var foundAlbums: spFoundGroups.filter(g => g.whole && g.sub.startsWith("album"))
+    readonly property var foundLists: spFoundGroups.filter(g => g.whole && g.sub.startsWith("playlist"))
+    // the first artist, else the first song's album
+    readonly property var topResult: {
+        if (foundArtists.length) return foundArtists[0];
+        const t = foundSongs?.tracks[0];
+        if (t?.albumUri) return { key: "found\n" + t.albumUri, name: t.album, sub: `album · ${t.albumArtist || t.artist}`, art: t.art, tracks: [], dur: 0, ctx: t.albumUri, whole: true };
+        return foundAlbums[0] ?? null;
+    }
+    readonly property var libShown: shown.filter(x => !x.g.key.startsWith("found\n"))
+    readonly property string emptyNote: root.mode === "list" && !root.lists.length ? "no lists yet · + on a song or an album"
+        : root.source === "server" && root.remoteNote && root.mode !== "list" ? root.remoteNote
+        : root.source === "spotify" && root.spotNote && root.mode !== "list" ? root.spotNote
+        : root.lib.length ? "nothing found"
+        : root.source === "server" ? "no music on the server" : root.source === "spotify" ? "nothing saved on Spotify yet" : "no music in ~/Music"
 
     // песни группы по порядку, с i-й — mpv перезапускается (musica lista), MPRIS-плеер приходит заново
     // Spotify songs go to Soloist (musica-spotify play) always inside a context, the only way a Connect player takes them:
@@ -398,6 +457,7 @@ PanelWindow {
 
     MouseArea { anchors.fill: parent; enabled: root.open; onPressed: root.close() }
 
+
     Stage {
         Rectangle {
             id: panel
@@ -408,47 +468,69 @@ PanelWindow {
             color: Theme.s1
             border { width: 1; color: Theme.s2 }
             focus: true
-            Keys.onEscapePressed: root.adding ? root.adding = null : root.settings ? root.settings = false : root.close() // из настроек — назад к списку
+            // the picker, then the settings, the queue, the search, and only then the panel
+            Keys.onEscapePressed: root.adding ? root.adding = null : root.settings ? root.settings = false : root.queueOpen ? root.queueOpen = false : root.q ? search.text = "" : root.close()
             MouseArea { anchors.fill: parent; onClicked: if (!root.settings && !root.adding) search.forceActiveFocus() }
-
-            // what plays, big: left column
-            MusicNow {
-                id: nowCol
-                x: 18
-                width: root.leftW
-                anchors { top: parent.top; topMargin: 18; bottom: parent.bottom; bottomMargin: 14 }
-                pl: root.pl
-                plPos: root.pos
-                spot: root.spOn
-                sp: root.spNow
-                spPos: root.spPos
-                queue: root.spQueue
-                devices: root.spDevices
-                liked: root.liked
-                onSpDo: (action, arg) => root.spRun(["do", action].concat(arg ? [arg] : []))
-                onSpLike: (uri, on) => root.spRun([on ? "like" : "unlike", uri])
-                onSpTransfer: id => root.spRun(["transfer", id])
-                onDevicesWanted: spDevicesProc.running = true
-            }
 
             Column {
                 id: head
-                x: root.leftW + 40
+                x: 18
                 y: 18
-                width: parent.width - x - 18
-                spacing: 14
+                width: parent.width - 36
+                spacing: 12
 
-                // шапка: заголовок, всё вперемешку, закрыть
+                // шапка: заголовок, поиск, всё вперемешку, настройки, закрыть
                 Item {
                     width: parent.width
-                    height: 40
-                    Column {
-                        x: 6
-                        anchors.verticalCenter: parent.verticalCenter
-                        Text { text: "Music"; font { family: Theme.ui; pixelSize: 20; weight: Font.DemiBold } color: Theme.fg }
-                        Lb { px: 10; text: root.settings ? "settings" : root.q ? root.foundLabel : root.mode === "list" ? `${root.lists.length} ${root.lists.length === 1 ? "list" : "lists"}` : `${root.lib.length} songs · ${root.groups.length} ${root.mode === "album" ? "albums" : root.mode === "artist" ? "artists" : root.source === "spotify" ? "playlists" : "folders"}` }
+                    height: 46
+                    Text { id: title; x: 6; anchors.verticalCenter: parent.verticalCenter; text: "Music"; font { family: Theme.ui; pixelSize: 20; weight: Font.DemiBold } color: Theme.fg }
+                    Rectangle {
+                        anchors { left: title.right; leftMargin: 18; right: btns.left; rightMargin: 14; verticalCenter: parent.verticalCenter }
+                        height: 46
+                        radius: Theme.corner(23)
+                        color: Theme.s2
+                        Icon { id: lens; x: 16; anchors.verticalCenter: parent.verticalCenter; text: "\u{F0349}"; color: Theme.grey; font.pixelSize: 19 }
+                        TextInput {
+                            id: search
+                            anchors { left: lens.right; leftMargin: 12; right: clear.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                            font { family: Theme.ui; pixelSize: 16 }
+                            color: Theme.fg
+                            selectionColor: Theme.s3
+                            clip: true
+                            onTextChanged: root.q = text
+                            cursorDelegate: Rectangle {
+                                width: 2
+                                color: Theme.accent
+                                Timer { running: search.activeFocus; interval: 500; repeat: true; onTriggered: parent.opacity = 1 - parent.opacity }
+                            }
+                            Text { visible: !search.text; x: 4; text: root.source === "spotify" ? "Search Spotify and your library" : "Search songs, artists, albums"; font: search.font; color: Theme.mute }
+                            Keys.onPressed: e => {
+                                if (e.key === Qt.Key_Escape) {
+                                    if (root.queueOpen) root.queueOpen = false; else if (search.text) search.text = ""; else root.close();
+                                    e.accepted = true;
+                                } else if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && root.shown.length) {
+                                    // Enter — первая найденная песня, дальше её альбом/папка по порядку
+                                    const x = root.shown[0];
+                                    root.play(x.g, Math.max(0, x.g.tracks.findIndex(t => t.path === x.hits[0]?.path)));
+                                    e.accepted = true;
+                                } else if (e.key === Qt.Key_Tab) {
+                                    root.mode = ({ album: "artist", artist: "folder", folder: "list", list: "album" })[root.mode];
+                                    e.accepted = true;
+                                }
+                            }
+                        }
+                        Icon {
+                            id: clear
+                            anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
+                            visible: !!search.text
+                            text: "\u{F0156}"
+                            font.pixelSize: 17
+                            color: Theme.grey
+                            TapHandler { onTapped: search.text = "" }
+                        }
                     }
                     Row {
+                        id: btns
                         anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                         spacing: 10
                         MusicBtn { icon: "\u{F049D}"; onClicked: root.shuffleAll() }
@@ -457,74 +539,29 @@ PanelWindow {
                     }
                 }
 
-                // поиск
-                Rectangle {
-                    visible: !root.settings
+                // своя библиотека, сервер Qodi Music или Spotify; how many on the right
+                Item {
                     width: parent.width
-                    height: 48
-                    radius: Theme.corner(24)
-                    color: Theme.s2
-                    Icon { id: lens; x: 16; anchors.verticalCenter: parent.verticalCenter; text: "\u{F0349}"; color: Theme.grey; font.pixelSize: 19 }
-                    TextInput {
-                        id: search
-                        anchors { left: lens.right; leftMargin: 12; right: clear.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                        font { family: Theme.ui; pixelSize: 16 }
-                        color: Theme.fg
-                        selectionColor: Theme.s3
-                        clip: true
-                        onTextChanged: root.q = text
-                        cursorDelegate: Rectangle {
-                            width: 2
-                            color: Theme.accent
-                            Timer { running: search.activeFocus; interval: 500; repeat: true; onTriggered: parent.opacity = 1 - parent.opacity }
-                        }
-                        Text { visible: !search.text; x: 4; text: "Search songs, artists, albums"; font: search.font; color: Theme.mute }
-                        Keys.onPressed: e => {
-                            if (e.key === Qt.Key_Escape) {
-                                if (search.text) search.text = ""; else root.close();
-                                e.accepted = true;
-                            } else if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && root.shown.length) {
-                                // Enter — первая найденная песня, дальше её альбом/папка по порядку
-                                const x = root.shown[0];
-                                root.play(x.g, Math.max(0, x.g.tracks.findIndex(t => t.path === x.hits[0].path)));
-                                e.accepted = true;
-                            } else if (e.key === Qt.Key_Tab) {
-                                root.mode = ({ album: "artist", artist: "folder", folder: "list", list: "album" })[root.mode];
-                                e.accepted = true;
-                            }
-                        }
+                    height: 36
+                    MusicTabs {
+                        id: sources
+                        width: 300
+                        height: 36
+                        opts: [["local", "local"], ["server", "server"], ["spotify", "spotify"]]
+                        value: root.source
+                        onPicked: v => root.source = v
                     }
-                    Icon {
-                        id: clear
-                        anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
-                        visible: !!search.text
-                        text: "\u{F0156}"
-                        font.pixelSize: 17
-                        color: Theme.grey
-                        TapHandler { onTapped: search.text = "" }
+                    Lb {
+                        anchors { left: sources.right; leftMargin: 16; right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                        horizontalAlignment: Text.AlignRight
+                        elide: Text.ElideLeft
+                        px: 10
+                        text: root.settings ? "settings" : root.q ? root.foundLabel : root.mode === "list" ? `${root.lists.length} ${root.lists.length === 1 ? "list" : "lists"}` : `${root.lib.length} songs · ${root.groups.length} ${root.mode === "album" ? "albums" : root.mode === "artist" ? "artists" : root.source === "spotify" ? "playlists" : "folders"}`
                     }
-                }
-
-                // своя библиотека или сервер Qodi Music; a list mixes both, so not over the lists
-                MusicTabs {
-                    visible: !root.settings && root.mode !== "list"
-                    width: parent.width
-                    opts: [["local", "local"], ["server", "server"], ["spotify", "spotify"]]
-                    value: root.source
-                    onPicked: v => { root.source = v; root.fold = {}; }
-                }
-
-                // по альбомам / по папкам (Tab в поиске)
-                MusicTabs {
-                    visible: !root.settings
-                    width: parent.width
-                    opts: [["album", "albums"], ["artist", "artists"], ["folder", root.source === "spotify" ? "playlists" : "folders"], ["list", "lists"]]
-                    value: root.mode
-                    onPicked: v => root.mode = v
                 }
 
                 Lb {
-                    visible: !!root.spotErr && !root.settings
+                    visible: !!root.spotErr
                     x: 6
                     width: parent.width - 12
                     wrapMode: Text.Wrap
@@ -534,97 +571,469 @@ PanelWindow {
                 }
             }
 
-            // библиотека
-            Flickable {
-                id: list
-                visible: !root.settings
-                // off while the picker is open: its rows' handlers would still see a click on the card above them (a
-                // MouseArea there doesn't stop pointer handlers) and play the song under it
-                enabled: !root.adding
-                anchors { left: head.left; leftMargin: -6; right: parent.right; rightMargin: 12; top: head.bottom; topMargin: 12; bottom: parent.bottom; bottomMargin: 14 }
-                clip: true
-                contentHeight: groupsCol.height
-                boundsBehavior: Flickable.StopAtBounds
+            // --- the library column: tabs as pills, then every album, artist, playlist or list
+            Rectangle {
+                id: side
+                x: 14
+                width: root.sideW
+                anchors { top: head.bottom; topMargin: 14; bottom: bar.top; bottomMargin: 12 }
+                radius: Theme.corner(26)
+                color: Theme.s2
 
-                Column {
-                    id: groupsCol
-                    width: list.width
-                    spacing: 4
+                Lb { id: libLabel; x: 16; y: 16; px: 10; text: "your library" }
+                Flow {
+                    id: modes
+                    anchors { left: parent.left; leftMargin: 12; right: parent.right; rightMargin: 12; top: libLabel.bottom; topMargin: 10 }
+                    spacing: 6
                     Repeater {
-                        model: root.shown
-                        MusicGroup {
+                        // Tab in the search goes round them too
+                        model: [["album", "albums"], ["artist", "artists"], ["folder", root.source === "spotify" ? "playlists" : "folders"], ["list", "lists"]]
+                        Rectangle {
+                            id: chip
                             required property var modelData
-                            width: groupsCol.width
-                            g: modelData.g
-                            hits: modelData.hits
-                            now: root.now
-                            listed: root.listed
-                            liked: root.liked
-                            onQueued: path => root.spRun(["do", "queue", path])
-                            onHearted: (path, on) => root.spRun([on ? "like" : "unlike", path])
-                            open: root.opened(modelData.g)
-                            onToggled: root.flip(modelData.g)
-                            onPicked: i => root.play(modelData.g, i)
-                            onAdd: (paths, what) => { root.adding = { paths, what }; pick.focusField(); }
-                            onDrop: i => root.dropFrom(modelData.g.list, i)
-                            onRemove: root.removeList(modelData.g.list)
+                            readonly property bool on: root.mode === modelData[0]
+                            width: chipLb.implicitWidth + 22
+                            height: 28
+                            radius: 14
+                            color: on ? Theme.fg : chipHov.hovered ? Theme.s3 : Theme.s1
+                            Lb { id: chipLb; anchors.centerIn: parent; px: 9; text: chip.modelData[1]; color: chip.on ? Theme.ink : Theme.grey }
+                            TapHandler { onTapped: root.mode = chip.modelData[0] }
+                            HoverHandler { id: chipHov; cursorShape: Qt.PointingHandCursor }
+                        }
+                    }
+                }
+                Flickable {
+                    id: libList
+                    anchors { left: parent.left; leftMargin: 6; right: parent.right; rightMargin: 6; top: modes.bottom; topMargin: 10; bottom: parent.bottom; bottomMargin: 6 }
+                    enabled: !root.adding
+                    clip: true
+                    contentHeight: libCol.height
+                    boundsBehavior: Flickable.StopAtBounds
+                    Column {
+                        id: libCol
+                        width: libList.width
+                        spacing: 2
+                        Repeater {
+                            model: root.groups
+                            MusicLibRow {
+                                required property var modelData
+                                width: libCol.width
+                                g: modelData
+                                sub: root.lineOf(modelData)
+                                selected: !root.q && !root.queueOpen && !root.settings && root.sel?.key === modelData.key
+                                live: root.isLive(modelData)
+                                onPicked: root.openGroup(modelData)
+                            }
+                        }
+                        Lb {
+                            visible: root.groups.length === 0
+                            x: 10
+                            width: libCol.width - 20
+                            topPadding: 16
+                            wrapMode: Text.Wrap
+                            px: 9
+                            text: root.emptyNote
+                        }
+                    }
+                }
+            }
+
+            // --- the middle: what is open, the search results, the queue or the settings
+            Item {
+                id: main
+                anchors { left: side.right; leftMargin: 10; right: parent.right; rightMargin: 12; top: head.bottom; topMargin: 14; bottom: bar.top; bottomMargin: 12 }
+
+                // an album, artist, playlist or list: big cover and play, then its songs
+                Flickable {
+                    id: detail
+                    anchors.fill: parent
+                    visible: !root.settings && !root.queueOpen && !root.q
+                    enabled: !root.adding // a click through the picker would play the song under it
+                    clip: true
+                    contentHeight: dCol.height + 12
+                    boundsBehavior: Flickable.StopAtBounds
+                    readonly property string forKey: root.sel?.key ?? ""
+                    onForKeyChanged: contentY = 0
+
+                    Column {
+                        id: dCol
+                        width: detail.width
+                        spacing: 2
+                        visible: !!root.sel
+
+                        Item {
+                            width: parent.width
+                            height: 164
+                            Art { id: big; x: 8; y: 6; width: 140; height: 140; step: 4; url: root.fileUrl(root.sel?.art ?? "") }
+                            Column {
+                                anchors { left: big.right; leftMargin: 20; right: parent.right; rightMargin: 8; verticalCenter: big.verticalCenter }
+                                spacing: 6
+                                Lb { px: 10; text: root.sel ? root.kindOf(root.sel) : "" }
+                                Text {
+                                    width: parent.width
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 2
+                                    elide: Text.ElideRight
+                                    textFormat: Text.PlainText
+                                    text: root.sel?.name ?? ""
+                                    font { family: Theme.ui; pixelSize: 26; weight: Font.DemiBold }
+                                    color: root.sel && root.isLive(root.sel) ? Theme.accent : Theme.fg
+                                }
+                                Lb { width: parent.width; elide: Text.ElideRight; px: 10; text: root.sel ? root.aboutOf(root.sel) : "" }
+                                Item { width: 1; height: 4 }
+                                Row {
+                                    spacing: 12
+                                    Rectangle {
+                                        width: 48
+                                        height: 48
+                                        radius: 24
+                                        color: Theme.accent
+                                        opacity: root.sel && (root.sel.whole || root.sel.tracks.length) ? 1 : 0.4
+                                        Icon { anchors.centerIn: parent; text: "\u{F040A}"; font.pixelSize: 24; color: Theme.on(Theme.accent) }
+                                        TapHandler { enabled: !!root.sel && (root.sel.whole || root.sel.tracks.length > 0); onTapped: root.play(root.sel, 0) }
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    }
+                                    // + the whole group to a list
+                                    MusicBtn {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: !!root.sel && root.sel.list === undefined && !root.sel.whole
+                                        icon: "\u{F0415}"
+                                        onClicked: { root.adding = { paths: root.sel.tracks.map(t => t.path), what: root.sel.name }; pick.focusField(); }
+                                    }
+                                    // a list's bin: red on the first tap, the second deletes it
+                                    Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: root.sel?.list !== undefined
+                                        width: 40
+                                        height: 40
+                                        radius: 20
+                                        color: root.sure ? Theme.red : binTap.pressed ? Theme.fg : Theme.s2
+                                        Icon { anchors.centerIn: parent; text: "\u{F09E7}"; font.pixelSize: 18; color: root.sure ? Theme.bg : binTap.pressed ? Theme.ink : Theme.fg }
+                                        TapHandler {
+                                            id: binTap
+                                            onTapped: if (root.sure) { root.sure = false; root.removeList(root.sel.list); } else root.sure = true
+                                        }
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    }
+                                    Lb { anchors.verticalCenter: parent.verticalCenter; visible: root.sure; px: 9; color: Theme.red; text: "tap again to delete" }
+                                }
+                            }
+                        }
+
+                        // the songs' header
+                        Item {
+                            visible: !!root.sel && !root.sel.whole && root.sel.tracks.length > 0
+                            width: parent.width
+                            height: 30
+                            Lb { x: 18; anchors.verticalCenter: parent.verticalCenter; px: 9; text: "#" }
+                            Lb { x: 56; anchors.verticalCenter: parent.verticalCenter; px: 9; text: "title" }
+                            Icon { anchors { right: parent.right; rightMargin: 20; verticalCenter: parent.verticalCenter } text: "\u{F0954}"; font.pixelSize: 14; color: Theme.grey }
+                            Rectangle { anchors { left: parent.left; leftMargin: 8; right: parent.right; rightMargin: 8; bottom: parent.bottom } height: 1; color: Theme.s3 }
+                        }
+                        Item { width: 1; height: 4 }
+
+                        Repeater {
+                            model: root.sel && !root.sel.whole ? root.sel.tracks : []
+                            MusicTrack {
+                                required property var modelData
+                                required property int index
+                                width: dCol.width
+                                t: modelData
+                                g: root.sel
+                                // an album by its track numbers; a list, playlist or artist by its order
+                                no: root.kindOf(root.sel) === "album" && modelData.track ? String(modelData.track).padStart(2, "0") : String(index + 1).padStart(2, "0")
+                                now: root.now
+                                playing: root.spOn ? !!root.spNow.playing : (root.pl?.isPlaying ?? false)
+                                listed: root.listed
+                                liked: root.liked
+                                onPicked: i => root.play(root.sel, i)
+                                onAdd: (paths, what) => { root.adding = { paths, what }; pick.focusField(); }
+                                onDrop: i => root.dropFrom(root.sel.list, i)
+                                onQueued: path => root.spRun(["do", "queue", path])
+                                onHearted: (path, on) => root.spRun([on ? "like" : "unlike", path])
+                            }
+                        }
+                        Lb {
+                            visible: !!root.sel && !!root.sel.whole
+                            x: 18
+                            width: parent.width - 36
+                            topPadding: 8
+                            wrapMode: Text.Wrap
+                            px: 9
+                            text: "Spotify doesn't let personal apps read the songs of playlists you only follow: ▶ plays it as a whole"
                         }
                     }
                     Lb {
-                        visible: root.shown.length === 0
-                        width: groupsCol.width
-                        topPadding: 30
+                        visible: !root.sel
+                        width: detail.width
+                        topPadding: 40
                         horizontalAlignment: Text.AlignHCenter
-                        text: root.mode === "list" && !root.lists.length ? "no lists yet · + on a song or an album"
-                            : root.source === "server" && root.remoteNote && root.mode !== "list" ? root.remoteNote
-                            : root.source === "spotify" && root.spotNote && root.mode !== "list" ? root.spotNote
-                            : root.lib.length ? "nothing found"
-                            : root.source === "server" ? "no music on the server" : root.source === "spotify" ? "nothing saved on Spotify yet" : "no music in ~/Music"
+                        wrapMode: Text.Wrap
+                        text: root.emptyNote
                     }
                 }
-            }
 
-            // the picker: over the list, at the bottom; a tap on the dimmed list closes it
-            Rectangle {
-                anchors { fill: list }
-                visible: !!root.adding
-                radius: Theme.corner(24)
-                color: Theme.fade(Theme.s1, 0.7)
-                MouseArea { anchors.fill: parent; onClicked: root.adding = null }
-            }
-            MusicPick {
-                id: pick
-                visible: !!root.adding
-                anchors { left: head.left; leftMargin: -6; right: parent.right; rightMargin: 12; bottom: parent.bottom; bottomMargin: 14 }
-                what: root.adding?.what ?? ""
-                paths: root.adding?.paths ?? []
-                lists: root.lists
-                onPicked: i => { root.addTo(i, paths); root.adding = null; }
-                onCreated: name => { root.newList(name, paths); root.adding = null; }
-                onDismissed: root.adding = null
-            }
+                // search: Spotify's results (top result, songs, artists, albums, playlists), then your library's matches
+                Flickable {
+                    id: found
+                    anchors.fill: parent
+                    visible: !root.settings && !root.queueOpen && !!root.q
+                    enabled: !root.adding
+                    clip: true
+                    contentHeight: fCol.height + 12
+                    boundsBehavior: Flickable.StopAtBounds
+                    readonly property string forQ: root.q
+                    onForQChanged: contentY = 0
 
-            // настройки: вместо поиска и списка, своя прокрутка (форма входа длиннее, чем помещается)
-            Flickable {
-                id: prefs
-                visible: root.settings
-                anchors { left: head.left; right: parent.right; rightMargin: 18; top: head.bottom; topMargin: 4; bottom: parent.bottom; bottomMargin: 14 }
-                clip: true
-                contentHeight: form.height
-                boundsBehavior: Flickable.StopAtBounds
-                MusicSettings {
-                    id: form
-                    width: prefs.width
-                    bin: root.bin
-                    dir: root.musicDir
-                    indexed: root.localRoot
-                    localCount: root.localLib.length
-                    remote: root.remote
-                    remoteNote: root.remoteNote
-                    spot: root.spot
-                    spotNote: root.spotNote
-                    onDirSaved: indexer.running = true
+                    Column {
+                        id: fCol
+                        width: found.width
+                        spacing: 6
+
+                        Lb { visible: !!root.spSearchKey && !root.spFound; x: 8; topPadding: 8; px: 10; text: "searching spotify…" }
+
+                        Lb { visible: !!root.topResult; x: 8; topPadding: 4; px: 10; text: "top result" }
+                        Rectangle {
+                            visible: !!root.topResult
+                            width: parent.width
+                            height: 112
+                            radius: Theme.corner(26)
+                            color: topTap.pressed ? Theme.s3 : Theme.s2
+                            Art { id: topArt; x: 14; anchors.verticalCenter: parent.verticalCenter; width: 84; height: 84; step: 3; url: root.topResult?.art ?? "" }
+                            Column {
+                                anchors { left: topArt.right; leftMargin: 16; right: topPlay.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
+                                spacing: 4
+                                Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: root.topResult?.name ?? ""; font { family: Theme.ui; pixelSize: 22; weight: Font.DemiBold } color: Theme.fg }
+                                Lb { width: parent.width; elide: Text.ElideRight; px: 9; text: root.topResult?.sub ?? "" }
+                            }
+                            Rectangle {
+                                id: topPlay
+                                anchors { right: parent.right; rightMargin: 18; verticalCenter: parent.verticalCenter }
+                                width: 48
+                                height: 48
+                                radius: 24
+                                color: Theme.accent
+                                Icon { anchors.centerIn: parent; text: "\u{F040A}"; font.pixelSize: 24; color: Theme.on(Theme.accent) }
+                            }
+                            TapHandler { id: topTap; onTapped: root.play(root.topResult, 0) }
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        }
+
+                        Lb { visible: !!root.foundSongs; x: 8; topPadding: 8; px: 10; text: "songs" }
+                        Repeater {
+                            model: root.foundSongs ? root.foundSongs.tracks.slice(0, 5) : []
+                            MusicTrack {
+                                required property var modelData
+                                required property int index
+                                width: fCol.width
+                                t: modelData
+                                g: root.foundSongs
+                                no: String(index + 1).padStart(2, "0")
+                                now: root.now
+                                playing: root.spOn ? !!root.spNow.playing : (root.pl?.isPlaying ?? false)
+                                listed: root.listed
+                                liked: root.liked
+                                onPicked: i => root.play(root.foundSongs, i)
+                                onAdd: (paths, what) => { root.adding = { paths, what }; pick.focusField(); }
+                                onQueued: path => root.spRun(["do", "queue", path])
+                                onHearted: (path, on) => root.spRun([on ? "like" : "unlike", path])
+                            }
+                        }
+
+                        // artists, albums, playlists: a row of cards each, scrolled sideways
+                        Repeater {
+                            model: [["artists", root.foundArtists], ["albums", root.foundAlbums], ["playlists", root.foundLists]]
+                            Column {
+                                id: shelf
+                                required property var modelData
+                                visible: modelData[1].length > 0
+                                width: fCol.width
+                                spacing: 2
+                                Lb { x: 8; topPadding: 8; px: 10; text: shelf.modelData[0] }
+                                Flickable {
+                                    width: parent.width
+                                    height: cards.height
+                                    contentWidth: cards.width
+                                    flickableDirection: Flickable.HorizontalFlick
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    clip: true
+                                    Row {
+                                        id: cards
+                                        Repeater {
+                                            model: shelf.modelData[1]
+                                            MusicCard {
+                                                required property var modelData
+                                                g: modelData
+                                                onPicked: root.play(modelData, 0)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Lb { visible: root.spFoundGroups.length > 0 && root.libShown.length > 0; x: 8; topPadding: 12; px: 10; text: "in your library" }
+                        Repeater {
+                            model: root.libShown
+                            Column {
+                                id: hit
+                                required property var modelData
+                                width: fCol.width
+                                spacing: 2
+                                MusicLibRow {
+                                    width: parent.width
+                                    g: hit.modelData.g
+                                    sub: `${root.lineOf(hit.modelData.g)}${hit.modelData.hits.length < hit.modelData.g.tracks.length ? ` · ${hit.modelData.hits.length} found` : ""}`
+                                    live: root.isLive(hit.modelData.g)
+                                    onPicked: root.openGroup(hit.modelData.g)
+                                }
+                                Repeater {
+                                    model: hit.modelData.hits
+                                    MusicTrack {
+                                        required property var modelData
+                                        width: fCol.width
+                                        t: modelData
+                                        g: hit.modelData.g
+                                        no: "·"
+                                        now: root.now
+                                        playing: root.spOn ? !!root.spNow.playing : (root.pl?.isPlaying ?? false)
+                                        listed: root.listed
+                                        liked: root.liked
+                                        onPicked: i => root.play(hit.modelData.g, i)
+                                        onAdd: (paths, what) => { root.adding = { paths, what }; pick.focusField(); }
+                                        onDrop: i => root.dropFrom(hit.modelData.g.list, i)
+                                        onQueued: path => root.spRun(["do", "queue", path])
+                                        onHearted: (path, on) => root.spRun([on ? "like" : "unlike", path])
+                                    }
+                                }
+                            }
+                        }
+                        Lb {
+                            visible: root.shown.length === 0 && !(root.spSearchKey && !root.spFound)
+                            width: fCol.width
+                            topPadding: 40
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            text: root.emptyNote
+                        }
+                    }
                 }
+
+                // the queue (Spotify): what plays, then what plays next; a tap on one skips there
+                Flickable {
+                    id: queue
+                    anchors.fill: parent
+                    visible: !root.settings && root.queueOpen
+                    clip: true
+                    contentHeight: qCol.height + 12
+                    boundsBehavior: Flickable.StopAtBounds
+                    Column {
+                        id: qCol
+                        width: queue.width
+                        spacing: 2
+                        Lb { x: 8; topPadding: 4; bottomPadding: 6; px: 10; text: "now playing" }
+                        Rectangle {
+                            visible: root.spOn
+                            width: qCol.width
+                            height: 56
+                            radius: Theme.corner(22)
+                            color: Theme.s2
+                            Art { id: qNowArt; x: 8; anchors.verticalCenter: parent.verticalCenter; width: 40; height: 40; step: 2; url: root.spNow.art ?? "" }
+                            Column {
+                                anchors { left: qNowArt.right; leftMargin: 12; right: qNowLen.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                                Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: root.spNow.title ?? ""; font { family: Theme.ui; pixelSize: 14; weight: Font.DemiBold } color: Theme.accent }
+                                Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: root.spNow.artist ?? ""; font { family: Theme.ui; pixelSize: 12 } color: Theme.grey }
+                            }
+                            Lb { id: qNowLen; anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter } px: 10; text: Media.time((root.spNow.dur ?? 0) / 1000) }
+                        }
+                        Lb { visible: !root.spOn; x: 8; width: qCol.width - 16; wrapMode: Text.Wrap; px: 9; text: "the queue is Spotify's: play something from Spotify" }
+                        Lb { visible: root.spOn; x: 8; topPadding: 14; bottomPadding: 6; px: 10; text: root.spQueue.length ? "next up" : "nothing next" }
+                        Repeater {
+                            model: root.spOn ? root.spQueue : []
+                            Rectangle {
+                                id: qRow
+                                required property var modelData
+                                required property int index
+                                width: qCol.width
+                                height: 52
+                                radius: Theme.corner(22)
+                                color: qTap.pressed ? Theme.s3 : qHov.hovered ? Theme.s2 : "transparent"
+                                TapHandler { id: qTap; onTapped: root.spRun(["do", "skip", String(qRow.index + 1)]) }
+                                HoverHandler { id: qHov; cursorShape: Qt.PointingHandCursor }
+                                Lb { id: qNo; x: 8; width: 30; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter; px: 10; text: String(qRow.index + 1).padStart(2, "0") }
+                                Art { id: qArt; anchors { left: qNo.right; leftMargin: 6; verticalCenter: parent.verticalCenter } width: 36; height: 36; step: 2; url: qRow.modelData.art }
+                                Column {
+                                    anchors { left: qArt.right; leftMargin: 12; right: qLen.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                                    Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: qRow.modelData.title; font { family: Theme.ui; pixelSize: 14 } color: Theme.fg }
+                                    Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: qRow.modelData.artist; font { family: Theme.ui; pixelSize: 12 } color: Theme.grey }
+                                }
+                                Lb { id: qLen; anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter } px: 10; text: Media.time(qRow.modelData.dur) }
+                            }
+                        }
+                    }
+                }
+
+                // настройки: вместо открытого в середине, своя прокрутка (форма входа длиннее, чем помещается)
+                Flickable {
+                    id: prefs
+                    visible: root.settings
+                    anchors { fill: parent; leftMargin: 8; rightMargin: 6 }
+                    clip: true
+                    contentHeight: form.height
+                    boundsBehavior: Flickable.StopAtBounds
+                    MusicSettings {
+                        id: form
+                        width: prefs.width
+                        bin: root.bin
+                        dir: root.musicDir
+                        indexed: root.localRoot
+                        localCount: root.localLib.length
+                        remote: root.remote
+                        remoteNote: root.remoteNote
+                        spot: root.spot
+                        spotNote: root.spotNote
+                        onDirSaved: indexer.running = true
+                    }
+                }
+
+                // the picker: over the middle, at the bottom; a tap on the dimmed rest closes it
+                Rectangle {
+                    anchors.fill: parent
+                    visible: !!root.adding
+                    radius: Theme.corner(24)
+                    color: Theme.fade(Theme.s1, 0.7)
+                    MouseArea { anchors.fill: parent; onClicked: root.adding = null }
+                }
+                MusicPick {
+                    id: pick
+                    visible: !!root.adding
+                    anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+                    what: root.adding?.what ?? ""
+                    paths: root.adding?.paths ?? []
+                    lists: root.lists
+                    onPicked: i => { root.addTo(i, paths); root.adding = null; }
+                    onCreated: name => { root.newList(name, paths); root.adding = null; }
+                    onDismissed: root.adding = null
+                }
+            }
+
+            // what plays, along the bottom
+            MusicBar {
+                id: bar
+                anchors { left: parent.left; leftMargin: 14; right: parent.right; rightMargin: 14; bottom: parent.bottom; bottomMargin: 14 }
+                pl: root.pl
+                plPos: root.pos
+                spot: root.spOn
+                sp: root.spNow
+                spPos: root.spPos
+                devices: root.spDevices
+                liked: root.liked
+                queueOpen: root.queueOpen
+                onSpDo: (action, arg) => root.spRun(["do", action].concat(arg ? [arg] : []))
+                onSpLike: (uri, on) => root.spRun([on ? "like" : "unlike", uri])
+                onSpTransfer: id => root.spRun(["transfer", id])
+                onDevicesWanted: spDevicesProc.running = true
+                onQueueToggled: { root.queueOpen = !root.queueOpen; if (root.queueOpen) root.settings = false; }
             }
         }
     }

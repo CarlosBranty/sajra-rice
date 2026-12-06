@@ -2,7 +2,7 @@ import QtQuick
 import qs
 import qs.components
 
-// a small round button on a song's row (MusicGroup): drawn only under the pointer, or always when `on` (a liked
+// a small round button on a song's row (MusicTrack) and in the playing bar: drawn only under the pointer, or always when `on` (a liked
 // song's heart); `cur` is the playing row, drawn inverted
 Item {
     id: root
