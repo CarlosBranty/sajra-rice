@@ -32,8 +32,9 @@ PACMAN=(
     kitty fish starship fastfetch btop cava eza zoxide direnv
     # apps from variables.lua
     thunar pavucontrol
-    # music panel and musica (mpv over MPRIS, ffprobe/ffmpeg for the index), downloads panel, keystroke overlay
-    mpv mpv-mpris ffmpeg aria2 showmethekey
+    # music panel and musica (mpv over MPRIS, ffprobe/ffmpeg for the index; spotifyd plays its Spotify tab),
+    # downloads panel, keystroke overlay
+    mpv mpv-mpris ffmpeg spotifyd aria2 showmethekey
     # printing: the PRINT page of Prefs (glyph-print over the CUPS tools). ghostscript: cups-filters' other
     # rasteriser (pdftoraster) gives the thermal driver an inverted page
     cups cups-filters ghostscript
@@ -94,6 +95,7 @@ LINKS=(
     "config/bin/musica                          .local/bin/musica"
     "config/bin/musica-index                    .local/bin/musica-index"
     "config/bin/musica-remote                   .local/bin/musica-remote"
+    "config/bin/musica-spotify                  .local/bin/musica-spotify"
     "config/bin/glyph-charge-setup              .local/bin/glyph-charge-setup"
     "config/bin/glyph-dl                        .local/bin/glyph-dl"
     "config/bin/glyph-print                     .local/bin/glyph-print"

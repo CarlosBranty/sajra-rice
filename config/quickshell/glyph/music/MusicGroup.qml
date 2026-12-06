@@ -10,7 +10,7 @@ import qs.services
 Column {
     id: root
 
-    required property var g      // группа: key, name, sub, art, tracks, dur
+    required property var g      // группа: key, name, sub, art, tracks, dur; Spotify: ctx (album/playlist URI), whole
     required property var hits   // её треки, прошедшие поиск
     property bool open
     property string now          // путь играющего трека
@@ -58,7 +58,8 @@ Column {
                 width: parent.width
                 elide: Text.ElideRight
                 px: 10
-                text: `${root.g.sub ? root.g.sub + " · " : ""}${root.hits.length < root.g.tracks.length ? root.hits.length + "/" : ""}${root.g.tracks.length} songs`
+                // g.whole: a Spotify playlist whose songs can't be read (someone else's), played as a whole
+                text: root.g.whole ? root.g.sub : `${root.g.sub ? root.g.sub + " · " : ""}${root.hits.length < root.g.tracks.length ? root.hits.length + "/" : ""}${root.g.tracks.length} songs`
             }
         }
         // + the whole group to a list; in a list, the bin: red on the first tap, the second deletes

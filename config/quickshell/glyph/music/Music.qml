@@ -13,6 +13,10 @@ import qs.services
 // пересобираем при каждом открытии (неизменённые файлы берутся из кэша, это доли секунды).
 // Local | Server: сервер Qodi Music (~/.local/bin/musica-remote login URL USER) → ~/.cache/musica/remote.json,
 // синхронизируется при каждом открытии; песни — URL потока, mpv играет их напрямую.
+// Spotify: ~/.local/bin/musica-spotify (login with your own developer app, Premium) → ~/.cache/musica/spotify.json,
+// re-synced on open when older than 10 minutes. Its "playlists" tab shows Liked Songs and your playlists (someone else's
+// play as a whole: Spotify doesn't let personal apps read their songs). Songs are spotify: URIs, played on spotifyd
+// (Spotify Connect) through musica-spotify play; spotifyd's MPRIS drives the now-playing card like mpv's
 // ⚙ в шапке — настройки (MusicSettings): папка библиотеки и вход на сервер, вместо поиска и списка
 // Lists (the third tab): ~/.config/musica/playlists.json, { lists: [{ name, tracks: [path] }] }. A path is a file or a
 // server URL, so one list mixes both libraries; a song no longer in either shows by its file name. + on a song or an
@@ -28,7 +32,11 @@ PanelWindow {
     function close() { open = false; }
     property bool settings: false
     onSettingsChanged: if (!settings) search.forceActiveFocus(); else panel.forceActiveFocus()
-    onOpenChanged: if (open) { settings = false; adding = null; indexer.running = true; remoteSync.running = true; listsFile.reload(); search.forceActiveFocus(); }
+    onOpenChanged: if (open) {
+        settings = false; adding = null; indexer.running = true; remoteSync.running = true; listsFile.reload(); search.forceActiveFocus();
+        // the whole library is many requests and Spotify limits personal apps: not on every open
+        if (spot.userId && !spot.error && Date.now() / 1000 - (spot.synced ?? 0) > 600) spotSync.running = true;
+    }
 
     property real t: open ? 1 : 0
     Behavior on t { NumberAnimation { duration: Theme.t; easing.type: Easing.BezierSpline; easing.bezierCurve: Theme.glide } }
@@ -44,12 +52,14 @@ PanelWindow {
 
     // --- библиотека: локальная или с сервера
     readonly property string cache: (Quickshell.env("XDG_CACHE_HOME") || Quickshell.env("HOME") + "/.cache") + "/musica/"
-    property string source: "local" // local | server
+    property string source: "local" // local | server | spotify
     property var localLib: []
     property string localRoot: ""   // какую папку проиндексировали
     property string musicDir: ""    // выбранная в настройках, "" — по умолчанию
     property var remote: ({ tracks: [] }) // server, user, error, tracks
-    readonly property var lib: source === "server" ? (remote.tracks ?? []) : localLib
+    property var spot: ({ tracks: [], lists: [] }) // user, userId, synced, error, tracks, lists: [{ name, uri, art, tracks: [uri] | null }]
+    readonly property var lib: source === "server" ? (remote.tracks ?? []) : source === "spotify" ? (spot.tracks ?? []) : localLib
+    function isSpot(p) { return String(p).startsWith("spotify:"); }
     FileView {
         path: root.cache + "library.json"
         watchChanges: true
@@ -71,8 +81,23 @@ PanelWindow {
         onFileChanged: reload()
         onLoaded: try { root.remote = JSON.parse(text()); } catch (e) {}
     }
+    FileView {
+        path: root.cache + "spotify.json"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: try { root.spot = JSON.parse(text()); } catch (e) {}
+    }
     Process { id: indexer; command: [root.bin + "musica-index"] }
     Process { id: remoteSync; command: [root.bin + "musica-remote", "sync"] }
+    Process { id: spotSync; command: [root.bin + "musica-spotify", "sync"] }
+    readonly property string spotNote: {
+        const e = spot.error;
+        if (e === "not_logged_in" || (!spot.userId && !e)) return "not connected · ⚙ → spotify";
+        if (e === "login_expired") return "session expired · ⚙ → spotify";
+        if (e) return `spotify: ${e}`;
+        return "";
+    }
     readonly property string remoteNote: {
         const e = remote.error;
         if (e === "not_logged_in" || (!remote.server && !e)) return "not connected · musica-remote login URL USER";
@@ -126,6 +151,7 @@ PanelWindow {
         const m = {};
         for (const t of localLib) m[t.path] = t;
         for (const t of remote.tracks ?? []) m[t.path] = t;
+        for (const t of spot.tracks ?? []) m[t.path] = t;
         return m;
     }
     function stub(p) {
@@ -144,6 +170,12 @@ PanelWindow {
             const tracks = l.tracks.map(p => known[p] ?? stub(p));
             const art = tracks.find(t => t.art)?.art ?? "";
             return { key: "list\n" + l.name, name: l.name, sub: "", art, tracks, dur: tracks.reduce((s, t) => s + (t.dur || 0), 0), list: i };
+        });
+        // Spotify's third tab: Liked Songs and the playlists, each played as itself (its context)
+        if (source === "spotify" && mode === "folder") return (spot.lists ?? []).map(l => {
+            const tracks = (l.tracks ?? []).map(u => known[u]).filter(t => !!t);
+            return { key: "spotify\n" + l.uri, name: l.name, sub: l.tracks ? "" : "followed playlist", art: l.art || (tracks.find(t => t.art)?.art ?? ""),
+                     tracks, dur: tracks.reduce((s, t) => s + (t.dur || 0), 0), ctx: l.uri, whole: !l.tracks };
         });
         const m = new Map();
         // by artist: the album's artist (a song with guests stays with its album), one group whatever the accents or case
@@ -173,7 +205,8 @@ PanelWindow {
             let g = m.get(key);
             if (!g) {
                 const parts = t.folder ? t.folder.split("/") : [];
-                g = { key, name: byAlbum ? t.album : (parts.pop() || "music"), sub: byAlbum ? (t.albumArtist || t.artist) : parts.join(" / "), art: t.art, tracks: [], dur: 0 };
+                g = { key, name: byAlbum ? t.album : (parts.pop() || "music"), sub: byAlbum ? (t.albumArtist || t.artist) : parts.join(" / "), art: t.art, tracks: [], dur: 0,
+                      ctx: byAlbum ? (t.albumUri ?? "") : "" }; // Spotify: the album plays as itself, on from the song
                 m.set(key, g);
             }
             g.tracks.push(t);
@@ -211,20 +244,37 @@ PanelWindow {
     function flip(g) { const f = Object.assign({}, fold); f[g.key] = !opened(g); fold = f; }
 
     // песни группы по порядку, с i-й — mpv перезапускается (musica lista), MPRIS-плеер приходит заново
+    // Spotify songs go to spotifyd (musica-spotify play): an album or playlist as its context, from the i-th song;
+    // loose ones (an artist, a list of ours) as up to 100 songs from it. A list of ours mixing both plays its files only
     function play(g, i) {
-        Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "lista", String(i)].concat(g.tracks.map(t => t.path)));
+        const at = g.tracks[i]?.path ?? "";
+        if (g.ctx && (isSpot(at) || g.whole))
+            return Quickshell.execDetached([bin + "musica-spotify", "play", "--context", g.ctx].concat(isSpot(at) ? ["--offset", at] : []));
+        const files = g.tracks.filter(t => !isSpot(t.path));
+        if (!files.length)
+            return Quickshell.execDetached([bin + "musica-spotify", "play"].concat(g.tracks.slice(i).map(t => t.path)));
+        const from = Math.max(0, files.findIndex(t => t.path === at));
+        Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "lista", String(from)].concat(files.map(t => t.path)));
     }
     function shuffleAll() {
         if (source === "local") return Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "aleatorio"]);
+        if (source === "spotify")
+            return spot.userId && Quickshell.execDetached([bin + "musica-spotify", "play", "--shuffle", "--context", `spotify:user:${spot.userId}:collection`]);
         const a = lib.map(t => t.path);
         for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
         if (a.length) Quickshell.execDetached(["env", "MUSICA_QUIET=1", bin + "musica", "lista", "0"].concat(a));
     }
 
     // --- плеер: свой mpv, иначе любой играющий
-    readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.player
-    readonly property bool mine: pl?.identity === "mpv"
+    // spotifyd (musica-spotify) counts as ours too: its song is matched by its Spotify id
+    function isSpotifyd(p) { return /spotifyd/i.test(p?.dbusName ?? "") || /spotifyd/i.test(p?.identity ?? ""); }
+    readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.players.find(p => isSpotifyd(p)) ?? Media.player
+    readonly property bool mine: pl?.identity === "mpv" || isSpotifyd(pl)
     readonly property string now: {
+        if (isSpotifyd(pl)) {
+            const id = `${pl.metadata?.["mpris:trackid"] ?? ""} ${pl.metadata?.["xesam:url"] ?? ""}`.match(/track[:\/]([A-Za-z0-9]{22})/);
+            return id ? "spotify:track:" + id[1] : "";
+        }
         const u = mine ? String(pl.metadata?.["xesam:url"] ?? "") : "";
         if (u.startsWith("file://")) return decodeURIComponent(u.slice(7));
         return /^https?:\/\//.test(u) ? u.split("?")[0] : ""; // поток с сервера: path в remote.json без токена
@@ -269,7 +319,7 @@ PanelWindow {
                         x: 6
                         anchors.verticalCenter: parent.verticalCenter
                         Text { text: "Music"; font { family: Theme.ui; pixelSize: 20; weight: Font.DemiBold } color: Theme.fg }
-                        Lb { px: 10; text: root.settings ? "settings" : root.q ? `${root.count} found` : root.mode === "list" ? `${root.lists.length} ${root.lists.length === 1 ? "list" : "lists"}` : `${root.lib.length} songs · ${root.groups.length} ${root.mode === "album" ? "albums" : root.mode === "artist" ? "artists" : "folders"}` }
+                        Lb { px: 10; text: root.settings ? "settings" : root.q ? `${root.count} found` : root.mode === "list" ? `${root.lists.length} ${root.lists.length === 1 ? "list" : "lists"}` : `${root.lib.length} songs · ${root.groups.length} ${root.mode === "album" ? "albums" : root.mode === "artist" ? "artists" : root.source === "spotify" ? "playlists" : "folders"}` }
                     }
                     Row {
                         anchors { right: parent.right; verticalCenter: parent.verticalCenter }
@@ -398,7 +448,7 @@ PanelWindow {
                 MusicTabs {
                     visible: !root.settings && root.mode !== "list"
                     width: parent.width
-                    opts: [["local", "local"], ["server", "server"]]
+                    opts: [["local", "local"], ["server", "server"], ["spotify", "spotify"]]
                     value: root.source
                     onPicked: v => { root.source = v; root.fold = {}; }
                 }
@@ -407,7 +457,7 @@ PanelWindow {
                 MusicTabs {
                     visible: !root.settings
                     width: parent.width
-                    opts: [["album", "albums"], ["artist", "artists"], ["folder", "folders"], ["list", "lists"]]
+                    opts: [["album", "albums"], ["artist", "artists"], ["folder", root.source === "spotify" ? "playlists" : "folders"], ["list", "lists"]]
                     value: root.mode
                     onPicked: v => root.mode = v
                 }
@@ -453,8 +503,9 @@ PanelWindow {
                         horizontalAlignment: Text.AlignHCenter
                         text: root.mode === "list" && !root.lists.length ? "no lists yet · + on a song or an album"
                             : root.source === "server" && root.remoteNote && root.mode !== "list" ? root.remoteNote
+                            : root.source === "spotify" && root.spotNote && root.mode !== "list" ? root.spotNote
                             : root.lib.length ? "nothing found"
-                            : root.source === "server" ? "no music on the server" : "no music in ~/Music"
+                            : root.source === "server" ? "no music on the server" : root.source === "spotify" ? "nothing saved on Spotify yet" : "no music in ~/Music"
                     }
                 }
             }
@@ -496,6 +547,8 @@ PanelWindow {
                     localCount: root.localLib.length
                     remote: root.remote
                     remoteNote: root.remoteNote
+                    spot: root.spot
+                    spotNote: root.spotNote
                     onDirSaved: indexer.running = true
                 }
             }
