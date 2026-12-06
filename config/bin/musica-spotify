@@ -18,7 +18,8 @@ the panel's now-playing card uses.
 """
 import base64
 import hashlib
-import http.server
+import html
+import http.server as httpserver
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -55,13 +57,18 @@ class ApiError(Exception):
 
 
 def write_private(path, data):
+    """0600 from the start, swapped in whole; its own temp file, so the panel's sync and a play refreshing the token
+    at the same moment never write into one file."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(data)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 def write_json(path, obj):
@@ -252,33 +259,41 @@ def access_token(conf_path, http_fn=http, now=None):
     return res["access_token"]
 
 
-def wait_for_code(state, timeout=300):
+def callback_server(state, port=PORT):
+    """The loopback server the browser comes back to, listening before the browser opens. Only an answer carrying this
+    sign-in's state ends it (a code, or Spotify's error such as access_denied); any other request is turned away."""
     got = {}
 
-    class Handler(http.server.BaseHTTPRequestHandler):
+    class Handler(httpserver.BaseHTTPRequestHandler):
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             q = urllib.parse.parse_qs(u.query)
-            if u.path != "/callback":
-                self.send_response(404)
+            if u.path != "/callback" or q.get("state", [""])[0] != state:
+                self.send_response(400)
                 self.end_headers()
                 return
-            ok = q.get("state", [""])[0] == state and "code" in q
-            if ok:
+            if "code" in q:
                 got["code"] = q["code"][0]
+                msg = "Spotify is connected. You can close this tab."
             else:
-                got["error"] = q.get("error", ["state mismatch"])[0]
+                got["error"] = q.get("error", ["no code"])[0]
+                msg = "Sign-in failed: " + html.escape(got["error"])
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            msg = "Spotify is connected. You can close this tab." if ok else f"Sign-in failed: {got['error']}"
             self.wfile.write(f"<!doctype html><title>glyph music</title><p style='font:16px sans-serif'>{msg}</p>".encode())
             threading.Thread(target=self.server.shutdown, daemon=True).start()
 
         def log_message(self, *_):
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", PORT), Handler)
+    try:
+        return httpserver.HTTPServer(("127.0.0.1", port), Handler), got
+    except OSError as e:
+        sys.exit(f"login failed: port {port} is busy ({e.strerror}); close what uses it and try again")
+
+
+def wait_for_code(srv, got, timeout=300):
     timer = threading.Timer(timeout, srv.shutdown)
     timer.start()
     try:
@@ -298,9 +313,10 @@ def cmd_login(args):
     verifier, challenge = pkce()
     state = secrets.token_urlsafe(16)
     url = authorize_url(client_id, challenge, state)
+    srv, got = callback_server(state)
     print(f"opening the browser to sign in to Spotify; if it doesn't open, visit:\n{url}", flush=True)
     subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    code = wait_for_code(state)
+    code = wait_for_code(srv, got)
     status, res = http("POST", TOKEN_URL, form={"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
                                                 "client_id": client_id, "code_verifier": verifier})
     if status != 200 or not res or "access_token" not in res:
@@ -369,8 +385,8 @@ def start_spotifyd():
         sys.exit("spotifyd is not installed: sudo pacman -S spotifyd, then musica-spotify player")
 
 
-def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=15, before=lambda: None):
-    """before(): runs once the player is there, right before it is told to play (the CLI stops mpv there)."""
+def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=15, started=lambda: None):
+    """started(): runs once Spotify has taken the play (the CLI stops mpv there), so a failure never leaves silence."""
     dev = pick_device((api.get("/me/player/devices") or {}).get("devices"), name)
     if not dev:
         start()
@@ -382,7 +398,6 @@ def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=1
     if not dev:
         sys.exit(f'the "{name}" player isn\'t on Spotify: is spotifyd signed in? musica-spotify player')
     q = urllib.parse.quote(dev["id"])
-    before()
     try:
         api.call("PUT", f"/me/player/play?device_id={q}", body)
     except ApiError as e:
@@ -391,6 +406,7 @@ def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=1
         # a player that just came up may need the session handed to it first
         api.call("PUT", "/me/player", {"device_ids": [dev["id"]], "play": False})
         api.call("PUT", f"/me/player/play?device_id={q}", body)
+    started()
     if shuffle:
         api.call("PUT", f"/me/player/shuffle?state=true&device_id={q}")
 
@@ -416,7 +432,7 @@ def cmd_play(args):
     if not context and not uris:
         sys.exit("usage: musica-spotify play [--shuffle] [--context URI] [--offset URI] [URI...]")
     try:
-        play(client(), device_name(), play_body(context, uris, offset), shuffle, before=stop_mpv)
+        play(client(), device_name(), play_body(context, uris, offset), shuffle, started=stop_mpv)
     except ApiError as e:
         if e.status == 403:
             sys.exit(f"Spotify refused to play ({e}); playback needs Premium")

@@ -35,7 +35,8 @@ PanelWindow {
     onOpenChanged: if (open) {
         settings = false; adding = null; indexer.running = true; remoteSync.running = true; listsFile.reload(); search.forceActiveFocus();
         // the whole library is many requests and Spotify limits personal apps: not on every open
-        if (spot.userId && !spot.error && Date.now() / 1000 - (spot.synced ?? 0) > 600) spotSync.running = true;
+        // a failed sync (offline) tries again; a signed-out or expired one waits for ⚙
+        if (spot.userId && spot.error !== "login_expired" && spot.error !== "not_logged_in" && Date.now() / 1000 - (spot.synced ?? 0) > 600) spotSync.running = true;
     }
 
     property real t: open ? 1 : 0
@@ -268,7 +269,8 @@ PanelWindow {
     // --- плеер: свой mpv, иначе любой играющий
     // spotifyd (musica-spotify) counts as ours too: its song is matched by its Spotify id
     function isSpotifyd(p) { return /spotifyd/i.test(p?.dbusName ?? "") || /spotifyd/i.test(p?.identity ?? ""); }
-    readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.players.find(p => isSpotifyd(p)) ?? Media.player
+    // spotifyd idles as a service: only one with a song loaded takes the card over from the browser and the rest
+    readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.players.find(p => isSpotifyd(p) && !!p.trackTitle) ?? Media.player
     readonly property bool mine: pl?.identity === "mpv" || isSpotifyd(pl)
     readonly property string now: {
         if (isSpotifyd(pl)) {

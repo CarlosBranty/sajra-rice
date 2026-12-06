@@ -11,8 +11,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "config" / "bin" / "musica-spotify"
@@ -175,6 +178,61 @@ class Login(unittest.TestCase):
             self.assertEqual(api.calls, [])
 
 
+class Callback(unittest.TestCase):
+    """The loopback server: only this sign-in's state ends it; Spotify's error is shown escaped."""
+
+    def serve(self, state):
+        srv, got = ms.callback_server(state, port=0)
+        t = threading.Thread(target=ms.wait_for_code, args=(srv, got, 10), daemon=True)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        return srv, got, t, base
+
+    def get(self, url):
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, ""
+
+    def test_requests_without_the_state_are_turned_away_and_the_right_one_ends_it(self):
+        srv, got, t, base = self.serve("st")
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            self.assertEqual(self.get(base + "/callback?code=evil")[0], 400)
+            self.assertEqual(self.get(base + "/callback?state=other&code=evil")[0], 400)
+            self.assertEqual(self.get(base + "/elsewhere?state=st&code=x")[0], 400)
+            self.assertEqual(got, {})
+            status, body = self.get(base + "/callback?state=st&code=good")
+            self.assertEqual((status, got), (200, {"code": "good"}))
+            self.assertIn("connected", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_spotifys_error_ends_it_and_is_escaped(self):
+        srv, got, t, base = self.serve("st")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            status, body = self.get(base + "/callback?state=st&error=" + urllib.parse.quote("<b>access_denied</b>"))
+            self.assertEqual((status, got), (200, {"error": "<b>access_denied</b>"}))
+            self.assertIn("&lt;b&gt;access_denied&lt;/b&gt;", body)
+            self.assertNotIn("<b>", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class Files(unittest.TestCase):
+    def test_private_files_are_0600_and_leave_no_temp_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "sub", "spotify.json")
+            ms.write_json(p, {"a": 1})
+            ms.write_json(p, {"a": 2})
+            self.assertEqual((read(p), oct(os.stat(p).st_mode & 0o777)), ({"a": 2}, "0o600"))
+            self.assertEqual(os.listdir(os.path.dirname(p)), ["spotify.json"])
+
+
 class Play(unittest.TestCase):
     def test_body_for_an_album_or_playlist_starting_at_a_song(self):
         self.assertEqual(ms.play_body(context="spotify:album:a1", offset="spotify:track:t2"),
@@ -216,18 +274,28 @@ class Play(unittest.TestCase):
         api = FakeApi({"/me/player/devices": {"devices": []}})
         stopped = []
         with self.assertRaises(SystemExit) as e:
-            ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, wait=0, tries=2, before=lambda: stopped.append(1))
+            ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, wait=0, tries=2, started=lambda: stopped.append(1))
         self.assertIn("spotifyd", str(e.exception))
         self.assertEqual(stopped, [], "the music already playing keeps playing when Spotify can't")
 
-    def test_mpv_stops_right_before_spotify_plays(self):
+    def test_mpv_stops_once_spotify_took_the_play(self):
         order = []
 
         def api(method, url, token=None, body=None, form=None):
             order.append(method)
             return (200, {"devices": [{"id": "d2", "name": "glyph"}]}) if method == "GET" else (204, None)
-        ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, before=lambda: order.append("stop"))
-        self.assertEqual(order, ["GET", "stop", "PUT"])
+        ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, started=lambda: order.append("stop"))
+        self.assertEqual(order, ["GET", "PUT", "stop"])
+
+    def test_a_refused_play_leaves_mpv_playing(self):
+        api = FakeApi({
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph"}]},
+            ("PUT", "/me/player/play?device_id=d2"): (502, {"error": {"status": 502, "message": "Bad gateway"}}),
+        })
+        stopped = []
+        with self.assertRaises(ms.ApiError):
+            ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, started=lambda: stopped.append(1))
+        self.assertEqual(stopped, [])
 
     def test_play_signed_out_never_stops_mpv(self):
         with tempfile.TemporaryDirectory() as d:
