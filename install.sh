@@ -32,9 +32,9 @@ PACMAN=(
     kitty fish starship fastfetch btop cava eza zoxide direnv
     # apps from variables.lua
     thunar pavucontrol
-    # music panel and musica (mpv over MPRIS, ffprobe/ffmpeg for the index; spotifyd plays its Spotify tab),
-    # downloads panel, keystroke overlay
-    mpv mpv-mpris ffmpeg spotifyd aria2 showmethekey
+    # music panel and musica (mpv over MPRIS, ffprobe/ffmpeg for the index; its Spotify tab downloads Spotify's
+    # Soloist player itself), downloads panel, keystroke overlay
+    mpv mpv-mpris ffmpeg aria2 showmethekey
     # printing: the PRINT page of Prefs (glyph-print over the CUPS tools). ghostscript: cups-filters' other
     # rasteriser (pdftoraster) gives the thermal driver an inverted page
     cups cups-filters ghostscript

@@ -4,8 +4,13 @@
   musica-spotify login CLIENT_ID   sign in with your Spotify developer app (opens the browser), then sync
   musica-spotify sync              fetch saved songs, saved albums and playlists → ~/.cache/musica/spotify.json
   musica-spotify play [--shuffle] [--context URI] [--offset URI] [URI...]
-                                   play on this PC (spotifyd), starting spotifyd when it isn't running
-  musica-spotify player            set up spotifyd once: its config, its own sign-in, its user service
+                                   play on this PC (Soloist), starting it when it isn't running
+  musica-spotify soloist-key       read your Soloist API key on stdin, store it with Soloist, start the player
+  musica-spotify soloist-update [--if-old]
+                                   download Spotify's current Soloist build (--if-old: only when 30 days or
+                                   fewer are left of the 90 a build lives)
+  musica-spotify ctl ARGS...       control the player here: now --json, play, pause, next, prev, seek MS,
+                                   volume N, shuffle on|off, repeat off|context|track, activate
   musica-spotify status            show the account, the library and the player
   musica-spotify logout            forget the tokens and empty the cached library
 
@@ -13,12 +18,17 @@ The developer app (developer.spotify.com/dashboard, "Web API" ticked) needs the 
 http://127.0.0.1:8989/callback; its owner needs Premium, and Spotify lets up to 5 accounts use it.
 Sign-in is PKCE: there is no client secret, and the tokens live in ~/.config/musica/spotify.json (0600).
 Apps in development mode can read the songs of your own and collaborative playlists only; playlists you follow are
-listed without songs and play as a whole. Sound comes from spotifyd, a Spotify Connect player whose MPRIS controls
-the panel's now-playing card uses.
+listed without songs and play as a whole. Sound comes from Spotify Soloist, Spotify's own headless Connect player
+(librespot-based ones such as spotifyd can no longer decrypt Spotify's audio): downloaded from Spotify on this machine
+into ~/.local/share/musica/soloist (never redistributed), run as the user service musica-soloist as the device
+"glyph", controlled locally with `soloist ctl`. Its API key comes from developer.spotify.com/dashboard/soloist and
+is kept by Soloist itself; the first time, pick "glyph" once in a Spotify app on the same network to pair it.
 """
 import base64
+import datetime
 import hashlib
 import html
+import io
 import http.server as httpserver
 import json
 import os
@@ -27,6 +37,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -46,8 +57,9 @@ CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser(
 CONF = os.path.join(CONF_DIR, "spotify.json")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "musica")
 OUT = os.path.join(CACHE, "spotify.json")
-SPOTIFYD_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "spotifyd", "spotifyd.conf")
 DEVICE = "glyph"
+SOLOIST_URL = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
+SOLOIST_LIFE = 90  # days a Soloist build works after its build date
 
 
 class ApiError(Exception):
@@ -349,20 +361,157 @@ def cmd_sync(_args):
     print(f"{len(lib['tracks'])} songs and {len(lib['lists'])} lists from Spotify ({lib['user']}) → {OUT}")
 
 
-# --- playback on spotifyd
+# --- the player: Spotify Soloist
+
+class SoloistPaths:
+    def __init__(self, home=None, cache=None, unit=None):
+        data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        self.home = home or os.path.join(data_home, "musica", "soloist")
+        self.builds = os.path.join(self.home, "builds")
+        self.bin = os.path.join(self.home, "soloist")  # a link to builds/<date>/soloist
+        self.data = os.path.join(self.home, "data")    # its stored session and API key
+        self.cache = cache or os.path.join(CACHE, "soloist")
+        self.unit = unit or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                                         "systemd", "user", "musica-soloist.service")
+
+
+UNIT_NAME = "musica-soloist.service"
+
+
+def build_date(version):
+    m = re.search(r"\((\d{8})\)", version or "")
+    try:
+        return datetime.datetime.strptime(m.group(1), "%Y%m%d").date() if m else None
+    except ValueError:
+        return None
+
+
+def days_left(version, today=None):
+    built = build_date(version)
+    if not built:
+        return None
+    return SOLOIST_LIFE - ((today or datetime.date.today()) - built).days
+
+
+def soloist_version(path):
+    try:
+        r = subprocess.run([path, "-V"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def fetch_soloist():
+    req = urllib.request.Request(SOLOIST_URL, headers={"User-Agent": "musica-spotify"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.read()
+
+
+def soloist_update(paths, fetch=fetch_soloist, today=None, if_old=False):
+    """Downloads Spotify's current build, checks it runs and is not older than the one in place, then swaps the link
+    to it; the build before it stays as a fallback, older ones are removed."""
+    current = soloist_version(paths.bin)
+    left = days_left(current, today)
+    if if_old and left is not None and left > 30:
+        return f"soloist build {build_date(current):%Y%m%d} is current ({left} days left)"
+    os.makedirs(paths.builds, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=".new-", dir=paths.builds)
+    try:
+        try:
+            with tarfile.open(fileobj=io.BytesIO(fetch()), mode="r:gz") as tar:
+                member = tar.getmember("soloist")
+                if not member.isfile():
+                    raise KeyError("soloist")
+                with tar.extractfile(member) as src, open(os.path.join(tmp, "soloist"), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        except (tarfile.TarError, KeyError, OSError, EOFError) as e:
+            sys.exit(f"soloist update failed: the download is not a Soloist build ({e})")
+        new = os.path.join(tmp, "soloist")
+        os.chmod(new, 0o755)
+        version = soloist_version(new)
+        built = build_date(version)
+        if not built:
+            sys.exit("soloist update failed: the downloaded build doesn't run here")
+        if build_date(current) and built < build_date(current):
+            return f"soloist build {build_date(current):%Y%m%d} is newer than Spotify's; kept"
+        dest = os.path.join(paths.builds, f"{built:%Y%m%d}")
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            shutil.rmtree(tmp)
+    link = paths.bin + ".new"
+    if os.path.lexists(link):
+        os.remove(link)
+    os.symlink(os.path.join(dest, "soloist"), link)
+    os.replace(link, paths.bin)
+    for old in sorted(os.listdir(paths.builds))[:-2]:
+        if not old.startswith("."):
+            shutil.rmtree(os.path.join(paths.builds, old), ignore_errors=True)
+    return f"soloist build {built:%Y%m%d} installed"
+
+
+def soloist_key(paths, key):
+    key = key.strip()
+    if not key:
+        sys.exit("no API key given: paste the one from developer.spotify.com/dashboard/soloist")
+    if not os.path.exists(paths.bin):
+        sys.exit("soloist is not installed: musica-spotify soloist-update")
+    os.makedirs(paths.data, mode=0o700, exist_ok=True)
+    r = subprocess.run([paths.bin, "setup-api-key", "--data-dir", paths.data], input=key + "\n", text=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        sys.exit(f"soloist didn't take the key: {r.stderr.strip()}")
+
+
+def soloist_unit(paths, updater):
+    return f"""# written by musica-spotify (glyph music panel): Spotify Soloist, the player of the panel's Spotify tab
+[Unit]
+Description=Spotify Soloist for the glyph music panel
+After=pipewire.service pipewire-pulse.service
+
+[Service]
+# a build lives 90 days: renew it in its last 30 before starting (a failed download doesn't stop the start)
+ExecStartPre=-{updater} soloist-update --if-old
+ExecStart={paths.bin} -n {DEVICE} -D {paths.data} -C {paths.cache} -z 512 -w 127.0.0.1:0
+Restart=on-failure
+RestartSec=5
+# 10: the build has expired; starting it again won't help (the next start renews it)
+RestartPreventExitStatus=10
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def ctl_argv(paths, args):
+    return [paths.bin, "ctl", "-D", paths.data] + list(args)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def install_unit(paths):
+    me = os.path.realpath(sys.argv[0])
+    os.makedirs(os.path.dirname(paths.unit), exist_ok=True)
+    with open(paths.unit, "w") as f:
+        f.write(soloist_unit(paths, shutil.which("musica-spotify") or me))
+    systemctl("daemon-reload")
+    systemctl("enable", UNIT_NAME)
+    systemctl("restart", UNIT_NAME)
+
+
+def start_player():
+    paths = SoloistPaths()
+    if not os.path.exists(paths.unit):
+        sys.exit("the player isn't set up: ⚙ → spotify → Soloist API key")
+    systemctl("start", UNIT_NAME)
+
 
 def device_name():
-    name = os.environ.get("MUSICA_SPOTIFY_DEVICE")
-    if name:
-        return name
-    try:
-        with open(SPOTIFYD_CONF) as f:
-            m = re.search(r'^\s*device_name\s*=\s*"([^"]*)"', f.read(), re.M)
-            if m and m.group(1):
-                return m.group(1)
-    except OSError:
-        pass
-    return DEVICE
+    return os.environ.get("MUSICA_SPOTIFY_DEVICE") or DEVICE
 
 
 def pick_device(devices, name):
@@ -378,18 +527,7 @@ def play_body(context=None, uris=None, offset=None):
     return {"uris": list(uris or [])[:100]}
 
 
-def start_spotifyd():
-    """The user service when there is one, else spotifyd on its own, outside this process."""
-    if shutil.which("systemctl") and subprocess.run(["systemctl", "--user", "cat", "spotifyd.service"],
-                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-        subprocess.run(["systemctl", "--user", "start", "spotifyd.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif shutil.which("spotifyd"):
-        subprocess.Popen(["spotifyd", "--no-daemon"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    else:
-        sys.exit("spotifyd is not installed: sudo pacman -S spotifyd, then musica-spotify player")
-
-
-def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=15, started=lambda: None):
+def play(api, name, body, shuffle=False, start=start_player, wait=0.7, tries=15, started=lambda: None):
     """started(): runs once Spotify has taken the play (the CLI stops mpv there), so a failure never leaves silence."""
     dev = pick_device((api.get("/me/player/devices") or {}).get("devices"), name)
     if not dev:
@@ -400,9 +538,9 @@ def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=1
             if dev:
                 break
     if not dev:
-        sys.exit(f'the "{name}" player isn\'t on Spotify: is spotifyd signed in? musica-spotify player')
+        sys.exit(f'the "{name}" player isn\'t on your Spotify yet: pick "{name}" once in a Spotify app on this network')
     q = urllib.parse.quote(dev["id"])
-    # spotifyd refuses a play while another device (or none) has the session: hand it over first
+    # a Connect player refuses a play while another device (or none) has the session: hand it over first
     if not dev.get("is_active"):
         api.call("PUT", "/me/player", {"device_ids": [dev["id"]], "play": False})
         time.sleep(wait)
@@ -451,34 +589,28 @@ def cmd_play(args):
         sys.exit(play_error(e))
 
 
-SPOTIFYD_TEMPLATE = """# written by musica-spotify player (glyph music panel); edit freely
-[global]
-device_name = "glyph"
-device_type = "computer"
-bitrate = 320
-use_mpris = true
-"""
+def cmd_soloist_update(args):
+    paths = SoloistPaths()
+    try:
+        print(soloist_update(paths, if_old="--if-old" in args))
+    except urllib.error.URLError as e:
+        sys.exit(f"soloist update failed: {getattr(e, 'reason', e)}")
+    if os.path.exists(paths.unit) and "--if-old" not in args:
+        systemctl("restart", UNIT_NAME)
 
 
-def cmd_player(_args):
-    if not shutil.which("spotifyd"):
-        sys.exit("spotifyd is not installed: sudo pacman -S spotifyd")
-    if not os.path.exists(SPOTIFYD_CONF):
-        os.makedirs(os.path.dirname(SPOTIFYD_CONF), exist_ok=True)
-        with open(SPOTIFYD_CONF, "w") as f:
-            f.write(SPOTIFYD_TEMPLATE)
-        print(f"wrote {SPOTIFYD_CONF}")
-    # spotifyd signs in on its own (librespot can't use this app's token): once, in the browser
-    print("signing spotifyd in to Spotify: follow the link it prints", flush=True)
-    if subprocess.run(["spotifyd", "authenticate"]).returncode != 0:
-        sys.exit("spotifyd authenticate failed")
-    if shutil.which("systemctl") and subprocess.run(["systemctl", "--user", "cat", "spotifyd.service"],
-                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-        subprocess.run(["systemctl", "--user", "enable", "--now", "spotifyd.service"])
-        subprocess.run(["systemctl", "--user", "restart", "spotifyd.service"])
-        print("spotifyd runs as a user service")
-    else:
-        print("no spotifyd user service: musica-spotify play starts it when needed")
+def cmd_soloist_key(_args):
+    paths = SoloistPaths()
+    if not os.path.exists(paths.bin):
+        cmd_soloist_update([])
+    soloist_key(paths, sys.stdin.read())
+    install_unit(paths)
+    print(f'Soloist runs as "{DEVICE}"; the first time, pick it once in a Spotify app on this network')
+
+
+def cmd_ctl(args):
+    paths = SoloistPaths()
+    os.execv(paths.bin, ctl_argv(paths, args))
 
 
 def cmd_status(_args):
@@ -492,7 +624,13 @@ def cmd_status(_args):
           f"  (synced {time.strftime('%Y-%m-%d %H:%M', time.localtime(lib['synced'])) if lib.get('synced') else 'never'})")
     if lib.get("error"):
         print(f"error:   {lib['error']}")
-    print(f"player:  {device_name()} ({'spotifyd installed' if shutil.which('spotifyd') else 'spotifyd not installed'})")
+    paths = SoloistPaths()
+    version = soloist_version(paths.bin)
+    left = days_left(version)
+    running = systemctl("is-active", "--quiet", UNIT_NAME) == 0
+    print(f"player:  Soloist {build_date(version) or 'not installed'}"
+          + (f", {left} days left" if left is not None else "") + (", running" if running else ", stopped")
+          + f" as {device_name()}")
 
 
 def cmd_logout(_args):
@@ -504,7 +642,8 @@ def cmd_logout(_args):
 
 
 def main():
-    cmds = {"login": cmd_login, "sync": cmd_sync, "play": cmd_play, "player": cmd_player, "status": cmd_status, "logout": cmd_logout}
+    cmds = {"login": cmd_login, "sync": cmd_sync, "play": cmd_play, "status": cmd_status, "logout": cmd_logout,
+            "soloist-key": cmd_soloist_key, "soloist-update": cmd_soloist_update, "ctl": cmd_ctl}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__.strip())
         sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)

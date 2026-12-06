@@ -15,8 +15,8 @@ import qs.services
 // синхронизируется при каждом открытии; песни — URL потока, mpv играет их напрямую.
 // Spotify: ~/.local/bin/musica-spotify (login with your own developer app, Premium) → ~/.cache/musica/spotify.json,
 // re-synced on open when older than 10 minutes. Its "playlists" tab shows Liked Songs and your playlists (someone else's
-// play as a whole: Spotify doesn't let personal apps read their songs). Songs are spotify: URIs, played on spotifyd
-// (Spotify Connect) through musica-spotify play; spotifyd's MPRIS drives the now-playing card like mpv's
+// play as a whole: Spotify doesn't let personal apps read their songs). Songs are spotify: URIs, played on Soloist
+// (Spotify's own headless Spotify Connect player, run as the user service musica-soloist) through musica-spotify play
 // ⚙ в шапке — настройки (MusicSettings): папка библиотеки и вход на сервер, вместо поиска и списка
 // Lists (the third tab): ~/.config/musica/playlists.json, { lists: [{ name, tracks: [path] }] }. A path is a file or a
 // server URL, so one list mixes both libraries; a song no longer in either shows by its file name. + on a song or an
@@ -92,7 +92,7 @@ PanelWindow {
     Process { id: indexer; command: [root.bin + "musica-index"] }
     Process { id: remoteSync; command: [root.bin + "musica-remote", "sync"] }
     Process { id: spotSync; command: [root.bin + "musica-spotify", "sync"] }
-    // a play runs here, not detached, so what Spotify or spotifyd refused shows under the tabs for a while
+    // a play runs here, not detached, so what Spotify or its player refused shows under the tabs for a while
     property string spotErr: ""
     Timer { id: spotErrClear; interval: 9000; onTriggered: root.spotErr = "" }
     Process {
@@ -263,7 +263,7 @@ PanelWindow {
     function flip(g) { const f = Object.assign({}, fold); f[g.key] = !opened(g); fold = f; }
 
     // песни группы по порядку, с i-й — mpv перезапускается (musica lista), MPRIS-плеер приходит заново
-    // Spotify songs go to spotifyd (musica-spotify play) always inside a context, the only way spotifyd takes them:
+    // Spotify songs go to Soloist (musica-spotify play) always inside a context, the only way a Connect player takes them:
     // an album or playlist from the i-th song; a loose one (an artist, a list of ours) inside its own album.
     // A list of ours mixing both plays its files only
     function play(g, i) {
@@ -286,16 +286,9 @@ PanelWindow {
     }
 
     // --- плеер: свой mpv, иначе любой играющий
-    // spotifyd (musica-spotify) counts as ours too: its song is matched by its Spotify id
-    function isSpotifyd(p) { return /spotifyd/i.test(p?.dbusName ?? "") || /spotifyd/i.test(p?.identity ?? ""); }
-    // spotifyd idles as a service: only one with a song loaded takes the card over from the browser and the rest
-    readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.players.find(p => isSpotifyd(p) && !!p.trackTitle) ?? Media.player
-    readonly property bool mine: pl?.identity === "mpv" || isSpotifyd(pl)
+    readonly property MprisPlayer pl: Media.players.find(p => p.identity === "mpv") ?? Media.player
+    readonly property bool mine: pl?.identity === "mpv"
     readonly property string now: {
-        if (isSpotifyd(pl)) {
-            const id = `${pl.metadata?.["mpris:trackid"] ?? ""} ${pl.metadata?.["xesam:url"] ?? ""}`.match(/track[:\/]([A-Za-z0-9]{22})/);
-            return id ? "spotify:track:" + id[1] : "";
-        }
         const u = mine ? String(pl.metadata?.["xesam:url"] ?? "") : "";
         if (u.startsWith("file://")) return decodeURIComponent(u.slice(7));
         return /^https?:\/\//.test(u) ? u.split("?")[0] : ""; // поток с сервера: path в remote.json без токена

@@ -3,6 +3,9 @@ login pieces (PKCE), token refresh, and how it starts playback on the spotifyd d
     python3 -m unittest discover -s tests -v
 """
 import base64
+import datetime
+import io
+import tarfile
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -308,7 +311,7 @@ class Play(unittest.TestCase):
         stopped = []
         with self.assertRaises(SystemExit) as e:
             ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, wait=0, tries=2, started=lambda: stopped.append(1))
-        self.assertIn("spotifyd", str(e.exception))
+        self.assertIn('pick "glyph" once in a Spotify app', str(e.exception))
         self.assertEqual(stopped, [], "the music already playing keeps playing when Spotify can't")
 
     def test_mpv_stops_once_spotify_took_the_play(self):
@@ -349,6 +352,98 @@ class Play(unittest.TestCase):
         })
         ms.play(ms.Client(api, lambda: "tok"), "glyph", {"context_uri": "spotify:user:u1:collection"}, shuffle=True, start=lambda: None)
         self.assertEqual([u for m, u, *_ in api.calls if m == "PUT"], [API + "/me/player/play?device_id=d2", API + "/me/player/shuffle?state=true&device_id=d2"])
+
+
+def fake_soloist(build, log):
+    """A stand-in for Spotify's soloist binary: prints its version and records how it was called (and its stdin)."""
+    return f"""#!/bin/sh
+if [ "$1" = -V ] || [ "$1" = --version ]; then echo "soloist 2.0.0.5 build 1 ({build}) (gabc) (linux/x86_64)"; exit 0; fi
+printf '%s\\n' "$*" >> {log}
+[ "$1" = setup-api-key ] && cat >> {log}.stdin
+exit 0
+"""
+
+
+def tarball(script):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        data = script.encode()
+        info = tarfile.TarInfo("soloist")
+        info.size, info.mode = len(data), 0o555
+        tar.addfile(info, io.BytesIO(data))
+        notes = b"# changelog"
+        info = tarfile.TarInfo("CHANGELOG.md")
+        info.size = len(notes)
+        tar.addfile(info, io.BytesIO(notes))
+    return buf.getvalue()
+
+
+class Soloist(unittest.TestCase):
+    """The player: Spotify's own headless client, downloaded on this machine, renewed before its 90 days run out."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.paths = ms.SoloistPaths(home=os.path.join(d, "soloist"), cache=os.path.join(d, "cache"), unit=os.path.join(d, "units", "musica-soloist.service"))
+        self.log = os.path.join(d, "calls.log")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_build_date_and_days_left_come_from_the_version(self):
+        v = "soloist 2.0.0.5 build 1796407327 (20261204) (g9ed23c064a) (linux/x86_64)"
+        self.assertEqual(ms.build_date(v), datetime.date(2026, 12, 4))
+        self.assertEqual(ms.days_left(v, today=datetime.date(2026, 12, 5)), 89)
+        self.assertEqual(ms.days_left(v, today=datetime.date(2027, 3, 10)), -6)
+        self.assertIsNone(ms.build_date("soloist without a date"))
+
+    def test_update_installs_the_downloaded_build_and_keeps_the_previous_one(self):
+        for n, build in enumerate(["20261001", "20261204", "20270301"]):
+            r = ms.soloist_update(self.paths, fetch=lambda: tarball(fake_soloist(build, self.log)), today=datetime.date(2027, 3, 2))
+            self.assertEqual(r, f"soloist build {build} installed")
+            self.assertIn(f"({build})", subprocess.run([self.paths.bin, "-V"], capture_output=True, text=True).stdout)
+        self.assertEqual(sorted(os.listdir(self.paths.builds)), ["20261204", "20270301"])
+
+    def test_update_if_old_leaves_a_fresh_build_alone_and_renews_one_about_to_expire(self):
+        ms.soloist_update(self.paths, fetch=lambda: tarball(fake_soloist("20261204", self.log)), today=datetime.date(2026, 12, 5))
+        fetched = []
+        def fetch():
+            fetched.append(1)
+            return tarball(fake_soloist("20270201", self.log))
+        self.assertEqual(ms.soloist_update(self.paths, fetch=fetch, today=datetime.date(2026, 12, 20), if_old=True), "soloist build 20261204 is current (74 days left)")
+        self.assertEqual(fetched, [])
+        self.assertEqual(ms.soloist_update(self.paths, fetch=fetch, today=datetime.date(2027, 2, 10), if_old=True), "soloist build 20270201 installed")
+
+    def test_a_download_that_isnt_soloist_changes_nothing(self):
+        ms.soloist_update(self.paths, fetch=lambda: tarball(fake_soloist("20261204", self.log)), today=datetime.date(2026, 12, 5))
+        with self.assertRaises(SystemExit):
+            ms.soloist_update(self.paths, fetch=lambda: b"<html>not found</html>", today=datetime.date(2026, 12, 5))
+        with self.assertRaises(SystemExit):
+            ms.soloist_update(self.paths, fetch=lambda: tarball("#!/bin/sh\necho nope\n"), today=datetime.date(2026, 12, 5))
+        self.assertIn("(20261204)", subprocess.run([self.paths.bin, "-V"], capture_output=True, text=True).stdout)
+
+    def test_the_key_goes_to_soloist_on_stdin_never_on_its_command_line(self):
+        ms.soloist_update(self.paths, fetch=lambda: tarball(fake_soloist("20261204", self.log)), today=datetime.date(2026, 12, 5))
+        ms.soloist_key(self.paths, "sk-secret-123\n")
+        with open(self.log) as f:
+            argv = f.read()
+        with open(self.log + ".stdin") as f:
+            given = f.read()
+        self.assertEqual(argv, f"setup-api-key --data-dir {self.paths.data}\n")
+        self.assertEqual(given.strip(), "sk-secret-123")
+        with self.assertRaises(SystemExit):
+            ms.soloist_key(self.paths, "  \n")
+
+    def test_the_service_runs_soloist_as_glyph_with_local_control_and_stops_on_an_expired_build(self):
+        unit = ms.soloist_unit(self.paths, updater="/home/u/.local/bin/musica-spotify")
+        self.assertIn(f"ExecStart={self.paths.bin} -n glyph -D {self.paths.data} -C {self.paths.cache} -z 512 -w 127.0.0.1:0", unit)
+        self.assertIn("ExecStartPre=-/home/u/.local/bin/musica-spotify soloist-update --if-old", unit)
+        self.assertIn("RestartPreventExitStatus=10", unit)
+        self.assertNotIn("-k", unit.split("ExecStart=")[1].split("\n")[0].split())
+        self.assertNotIn("api-key", unit)
+
+    def test_ctl_reaches_the_running_soloist_through_its_data_dir(self):
+        self.assertEqual(ms.ctl_argv(self.paths, ["now", "--json"]), [self.paths.bin, "ctl", "-D", self.paths.data, "now", "--json"])
 
 
 if __name__ == "__main__":

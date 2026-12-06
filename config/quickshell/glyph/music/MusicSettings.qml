@@ -128,7 +128,7 @@ Column {
 
     Rectangle { width: root.width; height: 1; color: Theme.s2 }
 
-    // --- Spotify (musica-spotify): your own developer app's Client ID, sign-in in the browser; sound from spotifyd
+    // --- Spotify (musica-spotify): your own developer app's Client ID, sign-in in the browser; sound from Spotify Soloist
     Lb { x: 6; text: "spotify" }
 
     Column {
@@ -148,24 +148,51 @@ Column {
             MusicPill { text: "sync"; busy: spotCmd.running && spotCmd.verb === "sync"; enabled: !spotCmd.running; onClicked: spotCmd.go("sync", []) }
             MusicPill { text: "disconnect"; enabled: !spotCmd.running; onClicked: spotCmd.go("logout", []) }
         }
-        // spotifyd signs in on its own, once, in a terminal (it prints a link)
+        // the player: Spotify Soloist, with its own API key (kept by Soloist; it reaches it on stdin, never in argv)
+        Lb {
+            x: 6
+            width: parent.width - 12
+            wrapMode: Text.Wrap
+            px: 10
+            text: "plays on Spotify Soloist · get its API key at developer.spotify.com/dashboard/soloist; then pick \"glyph\" once in a Spotify app on this network"
+        }
+        MusicField { id: soloKey; width: parent.width; label: "soloist api key"; hint: "set once · stays with Soloist"; secret: true; onAccepted: keySave.clicked() }
         Item {
             width: parent.width
             height: 40
             Lb {
-                anchors { left: parent.left; leftMargin: 6; right: player.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                anchors { left: parent.left; leftMargin: 6; right: keySave.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
                 px: 10
                 wrapMode: Text.Wrap
                 maximumLineCount: 2
                 elide: Text.ElideRight
-                text: "plays on spotifyd · sudo pacman -S spotifyd, then set it up once"
+                color: Theme.accent
+                text: soloCmd.running ? "downloading Soloist and starting it" : ""
             }
             MusicPill {
-                id: player
+                id: keySave
                 anchors.right: parent.right
-                text: "set up player"
-                onClicked: Quickshell.execDetached(["kitty", "--title", "spotifyd", "sh", "-c", `'${root.bin}musica-spotify' player; printf '\\nEnter to close'; read _`])
+                main: true
+                text: "save"
+                busy: soloCmd.running
+                enabled: !!soloKey.text.trim() && !soloCmd.running
+                onClicked: soloCmd.go(soloKey.text.trim())
             }
+        }
+    }
+    Process {
+        id: soloCmd
+        function go(key) {
+            root.spotMsg = "";
+            environment = { MUSICA_SOLOIST_KEY: key };
+            command = ["sh", "-c", 'printf "%s\\n" "$MUSICA_SOLOIST_KEY" | "$1" soloist-key', "_", root.bin + "musica-spotify"];
+            running = true;
+        }
+        stdout: StdioCollector { id: soloOut }
+        stderr: StdioCollector { id: soloErr }
+        onExited: code => {
+            soloKey.text = "";
+            root.spotMsg = code === 0 ? soloOut.text.trim().split("\n").pop() : (soloErr.text.trim().split("\n").pop() || "soloist setup failed");
         }
     }
 

@@ -48,8 +48,8 @@ play() { # play [--shuffle | --start N] RUTA...
     fi
     grep -q '^https\?://' "$LIST" && [ -f "$AUTH" ] && extra+=(--include="$AUTH")
     stop
-    # Spotify (musica-spotify) plays on spotifyd: one player at a time
-    playerctl -p spotifyd pause >/dev/null 2>&1
+    # Spotify (musica-spotify) plays on Soloist: one player at a time
+    command -v musica-spotify >/dev/null && musica-spotify ctl pause >/dev/null 2>&1
     if ! command -v mpv >/dev/null; then
         notify "Falta mpv" "sudo pacman -S mpv mpv-mpris"
         echo "Falta mpv: sudo pacman -S mpv mpv-mpris" >&2
