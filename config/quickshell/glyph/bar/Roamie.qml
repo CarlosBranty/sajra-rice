@@ -3,12 +3,15 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
 import qs
+import qs.hanami
 
 // Roamies (~/Projects/Roamies) vive en el bar: aquí descansa, en puntos, mientras no está en pantalla. Cuando tiene algo
 // que hacer sale de este hueco y luego vuelve a él; mientras está fuera queda solo el contorno. Nos hablamos por dos notas
 // en $XDG_RUNTIME_DIR/roamies: dock.json (nuestra: dónde está el hueco) y state.json (suya: si está fuera, y la reescribe
 // cada par de segundos — una nota vieja significa que Roamies no corre). Apagado: gris, y el clic lo arranca.
 // Clic: hablarle (--talk). Derecho: su panel. Central: llamarlo.
+// Canta: mientras suena música (Hanami manda su nivel por el socket del panel, ver hanami/Hanami.qml) abre la boca, un
+// hueco bajo los ojos que crece con el golpe, y da un saltito con él
 // Archivo aparte y no inline component: un inline component nuevo rompe la recarga en caliente (ver Pile.qml)
 Item {
     id: root
@@ -89,6 +92,14 @@ Item {
     property int blinks: 0 // cuántos parpadeos quedan en esta tanda
     function body(x, y) { return x >= 0 && x < 7 && y >= 0 && y < 7 && !((x === 0 || x === 6) && (y === 0 || y === 6)); }
     function eyeAt(x, y) { return y === 2 + lookY && (x === 2 + lookX || x === 4 + lookX); }
+    // la boca al cantar: cerrada en el silencio, un punto, la fila entera, y en los golpes fuertes también el de abajo
+    readonly property bool sing: home && Hanami.singing
+    readonly property int mouthOpen: !sing ? 0 : Hanami.music < 0.18 ? 0 : Hanami.music < 0.45 ? 1 : Hanami.music < 0.75 ? 2 : 3
+    function mouthAt(x, y) {
+        if (mouthOpen === 0) return false;
+        if (y === 4) return mouthOpen === 1 ? x === 3 : x >= 2 && x <= 4;
+        return mouthOpen === 3 && y === 5 && x === 3;
+    }
     function wink(n) { blinks = n; blink = true; open.restart(); }
     onHomeChanged: {
         lookX = 0; lookY = 0; face.y = 0;
@@ -99,6 +110,7 @@ Item {
         id: face
         width: parent.width
         height: parent.height
+        transform: Translate { y: root.sing ? -Hanami.music * 2 : 0 }
         SequentialAnimation on y {
             running: root.home
             loops: Animation.Infinite
@@ -114,6 +126,7 @@ Item {
                 readonly property int cx: index % 7
                 readonly property int cy: Math.floor(index / 7)
                 readonly property bool eye: root.eyeAt(cx, cy)
+                readonly property bool mouth: root.mouthAt(cx, cy)
                 readonly property bool rim: !root.body(cx - 1, cy) || !root.body(cx + 1, cy) || !root.body(cx, cy - 1) || !root.body(cx, cy + 1)
                 x: cx * 4
                 y: cy * 4
@@ -122,10 +135,10 @@ Item {
                 radius: 1.5
                 visible: root.body(cx, cy)
                 // en casa: encendido, ojos abiertos. Fuera: solo el contorno. Apagado: todo gris, ojos cerrados
-                color: root.home ? (eye && !root.blink ? "transparent" : Theme.fg) : !root.alive || rim ? Theme.s3 : "transparent"
+                color: root.home ? ((eye && !root.blink) || mouth ? "transparent" : Theme.fg) : !root.alive || rim ? Theme.s3 : "transparent"
                 // sale y entra por abajo: los puntos cambian en ola, fila a fila; los ojos — de golpe
                 Behavior on color {
-                    enabled: !eye
+                    enabled: !eye && !root.sing // la boca sigue el compás: sin fundido
                     SequentialAnimation { PauseAnimation { duration: root.home ? 0 : cy * 30 } ColorAnimation { duration: root.home ? 90 : 140 } }
                 }
             }

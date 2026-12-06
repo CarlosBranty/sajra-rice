@@ -19,6 +19,10 @@ Singleton {
     readonly property bool linked: sock.connected
     // everything Hanami shows, as it last sent it; null until it does (and again when it goes away)
     property var state: null
+    // singing along: the level (0..1) of the music a music app plays, about 25 times a second while it plays; the bar's
+    // Roamie opens its mouth with it. Hanami sends null when the music stops (or its Sing along switch is off)
+    property bool singing: false
+    property real music: 0
 
     // ---- the panel: open or not, its page and what's open on it (the same as panel.js's ui) ----
     property bool shown: false
@@ -252,6 +256,9 @@ Singleton {
             state = m.state;
             if (page === "money" && shown) moneyLoad();
             wantLooks();
+        } else if (m.kind === "music") {
+            singing = typeof m.level === "number";
+            music = singing ? Math.max(0, Math.min(1, m.level)) : 0;
         } else if (m.kind === "looks") takeLooks(m);
         else if (m.kind === "money") takeMoney(m.view, m);
         else if (m.kind === "note") {
@@ -290,6 +297,8 @@ Singleton {
                 if (root.shown && root.page === "money") root.moneyLoad();
             } else {
                 root.state = null;
+                root.singing = false;
+                root.music = 0;
                 root.mview = null;
                 root.oview = null;
                 root.oedit = null;
