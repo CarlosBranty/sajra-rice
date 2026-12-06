@@ -102,6 +102,7 @@ Column {
         }
         Icon {
             id: chev
+            visible: !root.g.whole // an album or playlist that plays as a whole has no songs to fold out
             anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
             text: "\u{F0140}"
             font.pixelSize: 18

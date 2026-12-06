@@ -160,8 +160,10 @@ PanelWindow {
     }
     // --- Spotify search: all of Spotify, as you type (after a pause), above your own library's matches
     property var spFound: null
-    Timer { id: spSearchWait; interval: 450; onTriggered: { spSearchProc.command = [root.bin + "musica-spotify", "search", root.q.trim()]; spSearchProc.running = true; } }
-    onQChanged: { spFound = null; if (source === "spotify" && spot.userId && q.trim().length >= 2) spSearchWait.restart(); else spSearchWait.stop(); }
+    Timer { id: spSearchWait; interval: 450; onTriggered: { spSearchProc.command = [root.bin + "musica-spotify", "search", root.spSearchKey]; spSearchProc.running = true; } }
+    // what to search Spotify for: typing, switching to the Spotify tab or the account loading all start it
+    readonly property string spSearchKey: source === "spotify" && spot.userId && q.trim().length >= 2 ? q.trim() : ""
+    onSpSearchKeyChanged: { spFound = null; if (spSearchKey) spSearchWait.restart(); else spSearchWait.stop(); }
     Process {
         id: spSearchProc
         stdout: StdioCollector { onStreamFinished: try { root.spFound = JSON.parse(text); } catch (e) {} }
@@ -337,6 +339,12 @@ PanelWindow {
         return out;
     }
     readonly property int count: shown.reduce((s, x) => s + x.hits.length, 0)
+    // searching Spotify too: say what came from all of Spotify, not only how many songs matched
+    readonly property string foundLabel: {
+        if (spSearchKey && !spFound) return "searching spotify…";
+        const a = spFound?.albums?.length ?? 0, p = spFound?.playlists?.length ?? 0;
+        return spFoundGroups.length ? `${count + a + p} found on spotify` : `${count} found`;
+    }
 
     function opened(g) {
         if (q) return true;
@@ -437,7 +445,7 @@ PanelWindow {
                         x: 6
                         anchors.verticalCenter: parent.verticalCenter
                         Text { text: "Music"; font { family: Theme.ui; pixelSize: 20; weight: Font.DemiBold } color: Theme.fg }
-                        Lb { px: 10; text: root.settings ? "settings" : root.q ? `${root.count} found` : root.mode === "list" ? `${root.lists.length} ${root.lists.length === 1 ? "list" : "lists"}` : `${root.lib.length} songs · ${root.groups.length} ${root.mode === "album" ? "albums" : root.mode === "artist" ? "artists" : root.source === "spotify" ? "playlists" : "folders"}` }
+                        Lb { px: 10; text: root.settings ? "settings" : root.q ? root.foundLabel : root.mode === "list" ? `${root.lists.length} ${root.lists.length === 1 ? "list" : "lists"}` : `${root.lib.length} songs · ${root.groups.length} ${root.mode === "album" ? "albums" : root.mode === "artist" ? "artists" : root.source === "spotify" ? "playlists" : "folders"}` }
                     }
                     Row {
                         anchors { right: parent.right; verticalCenter: parent.verticalCenter }

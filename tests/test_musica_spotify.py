@@ -518,8 +518,16 @@ class Do(unittest.TestCase):
         self.assertEqual(self.run_do("repeat", "track", there)[0], [("PUT", "/me/player/repeat?state=track")])
         self.assertEqual(self.run_do("queue", "spotify:track:t9", there)[0], [("POST", "/me/player/queue?uri=spotify%3Atrack%3At9")])
 
+    def test_skip_moves_on_to_a_song_further_down_the_queue(self):
+        # no endpoint plays the n-th queued song: skipping n times gets there, here and on another device
+        api, ctl = FakeApi({("POST", "/me/player/next"): (204, None)}), []
+        ms.do_action("skip", "3", {"src": "soloist"}, ms.Client(api, lambda: "tok"), ctl.append, wait=0)
+        self.assertEqual((ctl, api.calls), ([["next"], ["next"], ["next"]], []))
+        ms.do_action("skip", "2", {"src": "api"}, ms.Client(api, lambda: "tok"), ctl.append, wait=0)
+        self.assertEqual([(m, u[len(API):]) for m, u, *_ in api.calls], [("POST", "/me/player/next")] * 2)
+
     def test_bad_arguments_are_refused_before_anything_is_sent(self):
-        for action, arg in [("seek", "x"), ("volume", "150"), ("shuffle", "maybe"), ("repeat", "all"), ("queue", "https://evil"), ("dance", None)]:
+        for action, arg in [("seek", "x"), ("volume", "150"), ("shuffle", "maybe"), ("repeat", "all"), ("queue", "https://evil"), ("dance", None), ("skip", "0"), ("skip", "51"), ("skip", "x")]:
             with self.assertRaises(SystemExit):
                 self.run_do(action, arg, {"src": "soloist", "playing": True})
 

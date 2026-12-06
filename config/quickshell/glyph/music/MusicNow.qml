@@ -198,7 +198,7 @@ Item {
         }
     }
 
-    // Spotify: what plays next
+    // Spotify: what plays next; a tap on one skips there
     Lb { id: nextUp; visible: root.spot && root.queue.length > 0; anchors { top: card.bottom; topMargin: 16 } x: 8; text: "next up" }
     Flickable {
         visible: nextUp.visible
@@ -212,10 +212,15 @@ Item {
             spacing: 2
             Repeater {
                 model: root.queue
-                Item {
+                Rectangle {
                     required property var modelData
+                    required property int index
                     width: qCol.width
                     height: 46
+                    radius: Theme.corner(20)
+                    color: qTap.pressed ? Theme.s3 : qHov.hovered ? Theme.s2 : "transparent"
+                    TapHandler { id: qTap; onTapped: root.spDo("skip", String(index + 1)) }
+                    HoverHandler { id: qHov; cursorShape: Qt.PointingHandCursor }
                     Art { id: qArt; x: 6; anchors.verticalCenter: parent.verticalCenter; width: 34; height: 34; step: 2; url: modelData.art }
                     Column {
                         anchors { left: qArt.right; leftMargin: 10; right: qLen.left; rightMargin: 8; verticalCenter: parent.verticalCenter }

@@ -13,7 +13,8 @@
                                    volume N, shuffle on|off, repeat off|context|track, activate
   musica-spotify now               what plays (Soloist here, else the device that has the session), as JSON
   musica-spotify do ACTION [ARG]   toggle, play, pause, next, prev, seek MS, volume 0-100, shuffle on|off,
-                                   repeat off|context|track, queue URI: on Soloist here, else through the Web API
+                                   repeat off|context|track, queue URI, skip N (to the N-th song
+                                   in the queue): on Soloist here, else through the Web API
   musica-spotify queue             what plays next, as JSON
   musica-spotify search WORDS...   songs, albums and playlists on all of Spotify (10 of each), as JSON
   musica-spotify like URI | unlike URI
@@ -651,13 +652,21 @@ def check_action(action, arg):
         "volume": arg is not None and arg.isdigit() and 0 <= int(arg) <= 100,
         "shuffle": arg in ("on", "off"), "repeat": arg in ("off", "context", "track"),
         "queue": arg is not None and bool(URI.fullmatch(arg)),
+        "skip": arg is not None and arg.isdigit() and 1 <= int(arg) <= 50,
     }
     if not ok.get(action):
         sys.exit(f"musica-spotify do: can't {action} {arg or ''}".strip())
 
 
-def do_action(action, arg, now, api, ctl):
+def do_action(action, arg, now, api, ctl, wait=0.25):
     check_action(action, arg)
+    # the n-th song in the queue: no call plays it straight away, n skips reach it
+    if action == "skip":
+        for i in range(int(arg)):
+            if i:
+                time.sleep(wait)
+            do_action("next", None, now, api, ctl)
+        return
     if action == "toggle":
         action = "pause" if now.get("playing") else "play"
     if now.get("src") == "soloist":
