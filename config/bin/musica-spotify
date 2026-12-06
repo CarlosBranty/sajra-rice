@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""musica-spotify — connects the glyph music panel to your Spotify account (Premium).
+
+  musica-spotify login CLIENT_ID   sign in with your Spotify developer app (opens the browser), then sync
+  musica-spotify sync              fetch saved songs, saved albums and playlists → ~/.cache/musica/spotify.json
+  musica-spotify play [--shuffle] [--context URI] [--offset URI] [URI...]
+                                   play on this PC (spotifyd), starting spotifyd when it isn't running
+  musica-spotify player            set up spotifyd once: its config, its own sign-in, its user service
+  musica-spotify status            show the account, the library and the player
+  musica-spotify logout            forget the tokens and empty the cached library
+
+The developer app (developer.spotify.com/dashboard, "Web API" ticked) needs the redirect URI
+http://127.0.0.1:8989/callback; its owner needs Premium, and Spotify lets up to 5 accounts use it.
+Sign-in is PKCE: there is no client secret, and the tokens live in ~/.config/musica/spotify.json (0600).
+Apps in development mode can read the songs of your own and collaborative playlists only; playlists you follow are
+listed without songs and play as a whole. Sound comes from spotifyd, a Spotify Connect player whose MPRIS controls
+the panel's now-playing card uses.
+"""
+import base64
+import hashlib
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://api.spotify.com/v1"
+AUTH_URL = "https://accounts.spotify.com/authorize"
+TOKEN_URL = "https://accounts.spotify.com/api/token"
+PORT = 8989
+REDIRECT = f"http://127.0.0.1:{PORT}/callback"
+SCOPES = ("user-library-read playlist-read-private playlist-read-collaborative "
+          "user-read-playback-state user-modify-playback-state")
+
+CONF_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "musica")
+CONF = os.path.join(CONF_DIR, "spotify.json")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "musica")
+OUT = os.path.join(CACHE, "spotify.json")
+SPOTIFYD_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "spotifyd", "spotifyd.conf")
+DEVICE = "glyph"
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def write_private(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def write_json(path, obj):
+    write_private(path, json.dumps(obj, ensure_ascii=False))
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# --- HTTP: one function, so the tests can stand in for Spotify
+
+def http(method, url, token=None, body=None, form=None):
+    """→ (status, JSON or None). Network failures are status 0."""
+    data, headers = None, {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if body is not None:
+        data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+    elif form is not None:
+        data, headers["Content-Type"] = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+    elif method in ("PUT", "POST"):
+        data = b""
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw.strip() else None)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"null")
+        except ValueError:
+            return e.code, None
+    except (urllib.error.URLError, OSError) as e:
+        return 0, {"error": {"message": str(getattr(e, "reason", e))}}
+
+
+def error_message(res):
+    """Web API errors are {error: {message}}; the accounts service's are {error, error_description}."""
+    if not isinstance(res, dict):
+        return "error"
+    err = res.get("error")
+    if isinstance(err, dict):
+        return err.get("message") or err.get("reason") or "error"
+    return res.get("error_description") or err or "error"
+
+
+class Client:
+    def __init__(self, http_fn, token_fn):
+        self.http, self.token = http_fn, token_fn
+
+    def call(self, method, path, body=None):
+        url = path if path.startswith("http") else API + path
+        status, res = self.http(method, url, self.token(), body)
+        if status == 0:
+            raise ApiError(0, "unreachable")
+        if status >= 400:
+            raise ApiError(status, error_message(res))
+        return res
+
+    def get(self, path):
+        return self.call("GET", path)
+
+    def pages(self, path):
+        while path:
+            res = self.get(path) or {}
+            yield from res.get("items") or []
+            path = res.get("next")
+
+
+# --- the library
+
+def art(images):
+    """The smallest picture at least 200 px wide (the panel draws 64 px dots), else the biggest there is."""
+    imgs = sorted((i for i in images or [] if i.get("url")), key=lambda i: i.get("width") or 0)
+    if not imgs:
+        return ""
+    return next((i["url"] for i in imgs if (i.get("width") or 0) >= 200), imgs[-1]["url"])
+
+
+def names(people):
+    return ", ".join(p.get("name", "") for p in people or [] if p.get("name"))
+
+
+def entry(t, album=None):
+    album = album or t.get("album") or {}
+    album_artist = names(album.get("artists")) or names(t.get("artists"))
+    name = album.get("name") or ""
+    return {
+        "id": t["id"],
+        "path": t["uri"],
+        "title": t.get("name") or "",
+        "artist": names(t.get("artists")),
+        "albumArtist": album_artist,
+        "album": name,
+        "albumUri": album.get("uri") or "",
+        "folder": f"{album_artist}/{name}" if name else album_artist,
+        "track": t.get("track_number") or 0,
+        "disc": t.get("disc_number") or 0,
+        "dur": int((t.get("duration_ms") or 0) / 1000 + 0.5),
+        "art": art(album.get("images")),
+    }
+
+
+def playable(t):
+    return bool(t) and t.get("type", "track") == "track" and not t.get("is_local") and bool(t.get("id")) and bool(t.get("uri"))
+
+
+def build_library(api):
+    me = api.get("/me") or {}
+    uid = me.get("id", "")
+    tracks = {}
+
+    def keep(t, album=None):
+        if playable(t) and t["id"] not in tracks:
+            tracks[t["id"]] = entry(t, album)
+        return t["uri"] if playable(t) else None
+
+    liked = [u for u in (keep(x.get("track")) for x in api.pages("/me/tracks?limit=50")) if u]
+    for x in api.pages("/me/albums?limit=50"):
+        a = x.get("album") or {}
+        page = a.get("tracks") or {}
+        for t in page.get("items") or []:
+            keep(t, a)
+        if page.get("next"):
+            for t in api.pages(page["next"]):
+                keep(t, a)
+    lists = [{"name": "Liked Songs", "uri": f"spotify:user:{uid}:collection", "art": "", "tracks": liked}]
+    for p in api.pages("/me/playlists?limit=50"):
+        if not p or not p.get("id"):
+            continue
+        readable = (p.get("owner") or {}).get("id") == uid or p.get("collaborative")
+        songs = None
+        if readable:
+            songs = [u for u in (keep(x.get("item") or x.get("track")) for x in api.pages(f"/playlists/{p['id']}/items?limit=50")) if u]
+        lists.append({"name": p.get("name") or "", "uri": p.get("uri") or "", "art": art(p.get("images")), "tracks": songs})
+    return {"user": me.get("display_name") or uid, "userId": uid, "tracks": list(tracks.values()), "lists": lists}
+
+
+def save_failure(out, err):
+    old = read_json(out) or {}
+    if err.status == 401:
+        write_json(out, {**old, "tracks": [], "lists": [], "error": "login_expired"})
+    else:
+        write_json(out, {**old, "error": "unreachable" if err.status == 0 else str(err)})
+
+
+# --- sign-in (PKCE)
+
+def pkce():
+    verifier = secrets.token_urlsafe(64)[:96]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def authorize_url(client_id, challenge, state):
+    return AUTH_URL + "?" + urllib.parse.urlencode({
+        "client_id": client_id, "response_type": "code", "redirect_uri": REDIRECT, "scope": SCOPES,
+        "code_challenge_method": "S256", "code_challenge": challenge, "state": state,
+    })
+
+
+def save_tokens(conf, res, now):
+    conf = dict(conf)
+    conf["access_token"] = res["access_token"]
+    conf["refresh_token"] = res.get("refresh_token") or conf.get("refresh_token")
+    conf["expires_at"] = int(now + (res.get("expires_in") or 3600) - 60)
+    return conf
+
+
+def access_token(conf_path, http_fn=http, now=None):
+    now = time.time() if now is None else now
+    conf = read_json(conf_path)
+    if not conf or not conf.get("refresh_token"):
+        raise ApiError(401, "not signed in: musica-spotify login CLIENT_ID")
+    if conf.get("access_token") and conf.get("expires_at", 0) > now:
+        return conf["access_token"]
+    status, res = http_fn("POST", TOKEN_URL, form={"grant_type": "refresh_token", "refresh_token": conf["refresh_token"], "client_id": conf["client_id"]})
+    if status == 0:
+        raise ApiError(0, "unreachable")
+    if status >= 400 or not res or "access_token" not in res:
+        raise ApiError(401, error_message(res))
+    write_json(conf_path, save_tokens(conf, res, now))
+    return res["access_token"]
+
+
+def wait_for_code(state, timeout=300):
+    got = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            q = urllib.parse.parse_qs(u.query)
+            if u.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            ok = q.get("state", [""])[0] == state and "code" in q
+            if ok:
+                got["code"] = q["code"][0]
+            else:
+                got["error"] = q.get("error", ["state mismatch"])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            msg = "Spotify is connected. You can close this tab." if ok else f"Sign-in failed: {got['error']}"
+            self.wfile.write(f"<!doctype html><title>glyph music</title><p style='font:16px sans-serif'>{msg}</p>".encode())
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+        def log_message(self, *_):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", PORT), Handler)
+    timer = threading.Timer(timeout, srv.shutdown)
+    timer.start()
+    try:
+        srv.serve_forever()
+    finally:
+        timer.cancel()
+        srv.server_close()
+    if "code" not in got:
+        sys.exit(f"login failed: {got.get('error', 'no answer from the browser in 5 minutes')}")
+    return got["code"]
+
+
+def cmd_login(args):
+    if len(args) != 1 or not re.fullmatch(r"[0-9a-fA-F]{32}", args[0].strip()):
+        sys.exit("usage: musica-spotify login CLIENT_ID  (the 32-character Client ID of your app at developer.spotify.com)")
+    client_id = args[0].strip()
+    verifier, challenge = pkce()
+    state = secrets.token_urlsafe(16)
+    url = authorize_url(client_id, challenge, state)
+    print(f"opening the browser to sign in to Spotify; if it doesn't open, visit:\n{url}", flush=True)
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    code = wait_for_code(state)
+    status, res = http("POST", TOKEN_URL, form={"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT,
+                                                "client_id": client_id, "code_verifier": verifier})
+    if status != 200 or not res or "access_token" not in res:
+        sys.exit(f"login failed: {error_message(res)}")
+    write_json(CONF, save_tokens({"client_id": client_id}, res, time.time()))
+    # another account: the old library is no longer valid
+    if os.path.exists(OUT):
+        os.remove(OUT)
+    return cmd_sync([])
+
+
+def client():
+    return Client(http, lambda: access_token(CONF))
+
+
+def cmd_sync(_args):
+    if not read_json(CONF):
+        write_json(OUT, {"error": "not_logged_in", "tracks": [], "lists": []})
+        sys.exit("not signed in: musica-spotify login CLIENT_ID")
+    try:
+        lib = build_library(client())
+    except ApiError as e:
+        save_failure(OUT, e)
+        sys.exit(f"sync failed: {e}")
+    write_json(OUT, {**lib, "synced": int(time.time())})
+    print(f"{len(lib['tracks'])} songs and {len(lib['lists'])} lists from Spotify ({lib['user']}) → {OUT}")
+
+
+# --- playback on spotifyd
+
+def device_name():
+    name = os.environ.get("MUSICA_SPOTIFY_DEVICE")
+    if name:
+        return name
+    try:
+        with open(SPOTIFYD_CONF) as f:
+            m = re.search(r'^\s*device_name\s*=\s*"([^"]*)"', f.read(), re.M)
+            if m and m.group(1):
+                return m.group(1)
+    except OSError:
+        pass
+    return DEVICE
+
+
+def pick_device(devices, name):
+    return next((d for d in devices or [] if (d.get("name") or "").lower() == name.lower() and d.get("id")), None)
+
+
+def play_body(context=None, uris=None, offset=None):
+    if context:
+        body = {"context_uri": context}
+        if offset:
+            body["offset"] = {"uri": offset}
+        return body
+    return {"uris": list(uris or [])[:100]}
+
+
+def start_spotifyd():
+    """The user service when there is one, else spotifyd on its own, outside this process."""
+    if shutil.which("systemctl") and subprocess.run(["systemctl", "--user", "cat", "spotifyd.service"],
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        subprocess.run(["systemctl", "--user", "start", "spotifyd.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("spotifyd"):
+        subprocess.Popen(["spotifyd", "--no-daemon"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        sys.exit("spotifyd is not installed: sudo pacman -S spotifyd, then musica-spotify player")
+
+
+def play(api, name, body, shuffle=False, start=start_spotifyd, wait=0.7, tries=15, before=lambda: None):
+    """before(): runs once the player is there, right before it is told to play (the CLI stops mpv there)."""
+    dev = pick_device((api.get("/me/player/devices") or {}).get("devices"), name)
+    if not dev:
+        start()
+        for _ in range(tries):
+            time.sleep(wait)
+            dev = pick_device((api.get("/me/player/devices") or {}).get("devices"), name)
+            if dev:
+                break
+    if not dev:
+        sys.exit(f'the "{name}" player isn\'t on Spotify: is spotifyd signed in? musica-spotify player')
+    q = urllib.parse.quote(dev["id"])
+    before()
+    try:
+        api.call("PUT", f"/me/player/play?device_id={q}", body)
+    except ApiError as e:
+        if e.status != 404:
+            raise
+        # a player that just came up may need the session handed to it first
+        api.call("PUT", "/me/player", {"device_ids": [dev["id"]], "play": False})
+        api.call("PUT", f"/me/player/play?device_id={q}", body)
+    if shuffle:
+        api.call("PUT", f"/me/player/shuffle?state=true&device_id={q}")
+
+
+def stop_mpv():
+    run = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    subprocess.run(["pkill", "-f", "--", f"--input-ipc-server={run}/musica.sock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_play(args):
+    context = offset = None
+    shuffle, uris = False, []
+    it = iter(args)
+    for a in it:
+        if a == "--shuffle":
+            shuffle = True
+        elif a == "--context":
+            context = next(it, None)
+        elif a == "--offset":
+            offset = next(it, None)
+        elif a.startswith("spotify:"):
+            uris.append(a)
+    if not context and not uris:
+        sys.exit("usage: musica-spotify play [--shuffle] [--context URI] [--offset URI] [URI...]")
+    try:
+        play(client(), device_name(), play_body(context, uris, offset), shuffle, before=stop_mpv)
+    except ApiError as e:
+        if e.status == 403:
+            sys.exit(f"Spotify refused to play ({e}); playback needs Premium")
+        sys.exit(f"play failed: {e}")
+
+
+SPOTIFYD_TEMPLATE = """# written by musica-spotify player (glyph music panel); edit freely
+[global]
+device_name = "glyph"
+device_type = "computer"
+bitrate = 320
+use_mpris = true
+"""
+
+
+def cmd_player(_args):
+    if not shutil.which("spotifyd"):
+        sys.exit("spotifyd is not installed: sudo pacman -S spotifyd")
+    if not os.path.exists(SPOTIFYD_CONF):
+        os.makedirs(os.path.dirname(SPOTIFYD_CONF), exist_ok=True)
+        with open(SPOTIFYD_CONF, "w") as f:
+            f.write(SPOTIFYD_TEMPLATE)
+        print(f"wrote {SPOTIFYD_CONF}")
+    # spotifyd signs in on its own (librespot can't use this app's token): once, in the browser
+    print("signing spotifyd in to Spotify: follow the link it prints", flush=True)
+    if subprocess.run(["spotifyd", "authenticate"]).returncode != 0:
+        sys.exit("spotifyd authenticate failed")
+    if shutil.which("systemctl") and subprocess.run(["systemctl", "--user", "cat", "spotifyd.service"],
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        subprocess.run(["systemctl", "--user", "enable", "--now", "spotifyd.service"])
+        subprocess.run(["systemctl", "--user", "restart", "spotifyd.service"])
+        print("spotifyd runs as a user service")
+    else:
+        print("no spotifyd user service: musica-spotify play starts it when needed")
+
+
+def cmd_status(_args):
+    conf = read_json(CONF)
+    if not conf:
+        print("not signed in")
+        return
+    lib = read_json(OUT) or {}
+    print(f"account: {lib.get('user', '?')}")
+    print(f"library: {len(lib.get('tracks', []))} songs, {len(lib.get('lists', []))} lists"
+          f"  (synced {time.strftime('%Y-%m-%d %H:%M', time.localtime(lib['synced'])) if lib.get('synced') else 'never'})")
+    if lib.get("error"):
+        print(f"error:   {lib['error']}")
+    print(f"player:  {device_name()} ({'spotifyd installed' if shutil.which('spotifyd') else 'spotifyd not installed'})")
+
+
+def cmd_logout(_args):
+    if os.path.exists(CONF):
+        os.remove(CONF)
+    # the panel watches this file: an explicit state empties it right away
+    write_json(OUT, {"error": "not_logged_in", "tracks": [], "lists": []})
+    print("signed out")
+
+
+def main():
+    cmds = {"login": cmd_login, "sync": cmd_sync, "play": cmd_play, "player": cmd_player, "status": cmd_status, "logout": cmd_logout}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help") else 2)
+    cmds[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()

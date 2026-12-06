@@ -1,0 +1,254 @@
+"""Tests of config/bin/musica-spotify against a fake Spotify Web API: the library it caches for the music panel, its
+login pieces (PKCE), token refresh, and how it starts playback on the spotifyd device.
+    python3 -m unittest discover -s tests -v
+"""
+import base64
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "config" / "bin" / "musica-spotify"
+
+
+def load():
+    sys.dont_write_bytecode = True  # no __pycache__ next to the script (config/bin is linked into ~/.local/bin)
+    loader = importlib.machinery.SourceFileLoader("musica_spotify", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("musica_spotify", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ms = load()
+
+
+def read(path):
+    with open(path) as f:
+        return json.load(f)
+API = "https://api.spotify.com/v1"
+
+
+def track(i, album="a1", **kw):
+    t = {
+        "type": "track", "id": f"t{i}", "uri": f"spotify:track:t{i}", "name": f"Song {i}", "is_local": False,
+        "artists": [{"name": "Artist"}, {"name": "Guest"}], "track_number": i, "disc_number": 1, "duration_ms": 61500,
+        "album": {"id": album, "uri": f"spotify:album:{album}", "name": f"Album {album}", "artists": [{"name": "Band"}],
+                  "images": [{"url": "https://i/640", "width": 640}, {"url": "https://i/300", "width": 300}, {"url": "https://i/64", "width": 64}]},
+    }
+    t.update(kw)
+    return t
+
+
+class FakeApi:
+    """Answers GETs from a table of path → JSON (a path may carry its query); records every call."""
+
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def __call__(self, method, url, token=None, body=None, form=None):
+        self.calls.append((method, url, body, form))
+        path = url[len(API):] if url.startswith(API) else url
+        if (method, path) in self.routes:
+            r = self.routes[(method, path)]
+            return r if isinstance(r, tuple) else (200, r)
+        if method == "GET" and path in self.routes:
+            r = self.routes[path]
+            return r if isinstance(r, tuple) else (200, r)
+        return 404, {"error": {"status": 404, "message": "not found"}}
+
+
+LIBRARY = {
+    "/me": {"id": "u1", "display_name": "Carlos"},
+    "/me/tracks?limit=50": {"items": [{"track": track(1)}], "next": API + "/me/tracks?offset=50&limit=50"},
+    "/me/tracks?offset=50&limit=50": {"items": [{"track": track(2, album="a2")}, {"track": track(9, is_local=True)}], "next": None},
+    "/me/albums?limit=50": {"items": [{"album": {
+        "id": "a3", "uri": "spotify:album:a3", "name": "Album a3", "artists": [{"name": "Other"}], "images": [],
+        "tracks": {"items": [{k: v for k, v in track(3, album="a3").items() if k != "album"}], "next": API + "/albums/a3/tracks?offset=50"}}}],
+        "next": None},
+    "/albums/a3/tracks?offset=50": {"items": [{k: v for k, v in track(4, album="a3").items() if k != "album"}], "next": None},
+    "/me/playlists?limit=50": {"items": [
+        {"id": "p1", "uri": "spotify:playlist:p1", "name": "Mine", "owner": {"id": "u1"}, "collaborative": False,
+         "images": [{"url": "https://i/p1", "width": 300}]},
+        {"id": "p2", "uri": "spotify:playlist:p2", "name": "Followed", "owner": {"id": "spotify"}, "collaborative": False, "images": []},
+        {"id": "p3", "uri": "spotify:playlist:p3", "name": "Shared", "owner": {"id": "friend"}, "collaborative": True, "images": []},
+    ], "next": None},
+    # February 2026: /items, and each entry's track under "item" (older answers had "track")
+    "/playlists/p1/items?limit=50": {"items": [{"item": track(1)}, {"item": {"type": "episode", "id": "e1", "uri": "spotify:episode:e1"}}, {"item": None}], "next": None},
+    "/playlists/p3/items?limit=50": {"items": [{"track": track(5, album="a5")}], "next": None},
+}
+
+
+class Library(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(LIBRARY)
+        self.lib = ms.build_library(ms.Client(self.api, lambda: "tok"))
+
+    def test_every_saved_song_album_track_and_own_playlist_song_once(self):
+        self.assertEqual(sorted(t["id"] for t in self.lib["tracks"]), ["t1", "t2", "t3", "t4", "t5"])
+
+    def test_a_song_carries_what_the_panel_groups_and_plays_by(self):
+        t1 = next(t for t in self.lib["tracks"] if t["id"] == "t1")
+        self.assertEqual(t1, {
+            "id": "t1", "path": "spotify:track:t1", "title": "Song 1", "artist": "Artist, Guest", "albumArtist": "Band",
+            "album": "Album a1", "albumUri": "spotify:album:a1", "folder": "Band/Album a1", "track": 1, "disc": 1,
+            "dur": 62, "art": "https://i/300",
+        })
+
+    def test_album_tracks_take_the_album_from_the_saved_album(self):
+        t4 = next(t for t in self.lib["tracks"] if t["id"] == "t4")
+        self.assertEqual((t4["album"], t4["albumArtist"], t4["albumUri"], t4["art"]), ("Album a3", "Other", "spotify:album:a3", ""))
+
+    def test_liked_songs_first_then_playlists_with_songs_only_when_readable(self):
+        lists = self.lib["lists"]
+        self.assertEqual([(l["name"], l["uri"], l["tracks"]) for l in lists], [
+            ("Liked Songs", "spotify:user:u1:collection", ["spotify:track:t1", "spotify:track:t2"]),
+            ("Mine", "spotify:playlist:p1", ["spotify:track:t1"]),
+            # someone else's playlist: dev-mode apps can't read its songs, it still plays as a whole
+            ("Followed", "spotify:playlist:p2", None),
+            ("Shared", "spotify:playlist:p3", ["spotify:track:t5"]),
+        ])
+        self.assertEqual(lists[1]["art"], "https://i/p1")
+        gets = [u for m, u, *_ in self.api.calls if m == "GET"]
+        self.assertFalse(any("/playlists/p2/" in u for u in gets), "a followed playlist's items are never asked for")
+
+    def test_user(self):
+        self.assertEqual((self.lib["user"], self.lib["userId"]), ("Carlos", "u1"))
+
+
+class Errors(unittest.TestCase):
+    def test_an_api_error_carries_status_and_message(self):
+        api = FakeApi({"/me": (403, {"error": {"status": 403, "message": "User not registered in the Developer Dashboard"}})})
+        with self.assertRaises(ms.ApiError) as e:
+            ms.build_library(ms.Client(api, lambda: "tok"))
+        self.assertEqual(e.exception.status, 403)
+        self.assertIn("Developer Dashboard", str(e.exception))
+
+    def test_sync_keeps_the_last_library_when_the_network_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "spotify.json")
+            ms.write_json(out, {"user": "Carlos", "tracks": [{"id": "t1"}], "lists": [{"name": "Mine"}]})
+            ms.save_failure(out, ms.ApiError(0, "unreachable"))
+            self.assertEqual(read(out), {"user": "Carlos", "tracks": [{"id": "t1"}], "lists": [{"name": "Mine"}], "error": "unreachable"})
+            ms.save_failure(out, ms.ApiError(401, "expired"))
+            self.assertEqual(read(out), {"user": "Carlos", "tracks": [], "lists": [], "error": "login_expired"})
+
+
+class Login(unittest.TestCase):
+    def test_pkce_challenge_is_the_verifiers_sha256_in_base64url(self):
+        v, c = ms.pkce()
+        self.assertTrue(43 <= len(v) <= 128)
+        self.assertEqual(c, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode())
+
+    def test_authorize_url_asks_for_the_library_and_the_player_with_a_loopback_redirect(self):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(ms.authorize_url("cid", "chal", "st")).query)
+        self.assertEqual(q["client_id"], ["cid"])
+        self.assertEqual(q["redirect_uri"], ["http://127.0.0.1:8989/callback"])
+        self.assertEqual((q["code_challenge"], q["code_challenge_method"], q["state"]), (["chal"], ["S256"], ["st"]))
+        for s in ("user-library-read", "playlist-read-private", "playlist-read-collaborative", "user-read-playback-state", "user-modify-playback-state"):
+            self.assertIn(s, q["scope"][0].split())
+
+    def test_an_expired_token_is_refreshed_and_saved(self):
+        api = FakeApi({("POST", ms.TOKEN_URL): (200, {"access_token": "new", "expires_in": 3600})})
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "spotify.json")
+            ms.write_json(conf, {"client_id": "cid", "access_token": "old", "refresh_token": "r1", "expires_at": 100})
+            self.assertEqual(ms.access_token(conf, api, now=1000), "new")
+            saved = read(conf)
+            self.assertEqual((saved["access_token"], saved["refresh_token"], saved["expires_at"]), ("new", "r1", 1000 + 3600 - 60))
+            self.assertEqual(api.calls[0][3], {"grant_type": "refresh_token", "refresh_token": "r1", "client_id": "cid"})
+            self.assertEqual(oct(os.stat(conf).st_mode & 0o777), "0o600")
+
+    def test_a_fresh_token_is_used_as_is(self):
+        api = FakeApi({})
+        with tempfile.TemporaryDirectory() as d:
+            conf = os.path.join(d, "spotify.json")
+            ms.write_json(conf, {"client_id": "cid", "access_token": "tok", "refresh_token": "r1", "expires_at": 5000})
+            self.assertEqual(ms.access_token(conf, api, now=1000), "tok")
+            self.assertEqual(api.calls, [])
+
+
+class Play(unittest.TestCase):
+    def test_body_for_an_album_or_playlist_starting_at_a_song(self):
+        self.assertEqual(ms.play_body(context="spotify:album:a1", offset="spotify:track:t2"),
+                         {"context_uri": "spotify:album:a1", "offset": {"uri": "spotify:track:t2"}})
+        self.assertEqual(ms.play_body(context="spotify:playlist:p2"), {"context_uri": "spotify:playlist:p2"})
+
+    def test_body_for_loose_songs_starts_at_the_first_and_keeps_at_most_100(self):
+        uris = [f"spotify:track:t{i}" for i in range(150)]
+        self.assertEqual(ms.play_body(uris=uris[:3]), {"uris": uris[:3]})
+        self.assertEqual(ms.play_body(uris=uris), {"uris": uris[:100]})
+
+    def test_the_device_is_found_by_name(self):
+        devs = [{"id": "d1", "name": "Phone"}, {"id": "d2", "name": "glyph"}]
+        self.assertEqual(ms.pick_device(devs, "glyph")["id"], "d2")
+        self.assertEqual(ms.pick_device(devs, "GLYPH")["id"], "d2")
+        self.assertIsNone(ms.pick_device(devs, "laptop"))
+
+    def test_play_starts_on_the_spotifyd_device(self):
+        api = FakeApi({
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph"}]},
+            ("PUT", "/me/player/play?device_id=d2"): (204, None),
+        })
+        ms.play(ms.Client(api, lambda: "tok"), "glyph", ms.play_body(context="spotify:album:a1"), start=lambda: self.fail("already running"))
+        self.assertEqual(api.calls[-1][:3], ("PUT", API + "/me/player/play?device_id=d2", {"context_uri": "spotify:album:a1"}))
+
+    def test_play_starts_spotifyd_and_waits_for_its_device(self):
+        seen = {"n": 0}
+
+        def devices(method, url, token=None, body=None, form=None):
+            if url.endswith("/me/player/devices"):
+                seen["n"] += 1
+                return 200, {"devices": [{"id": "d2", "name": "glyph"}] if seen["n"] >= 3 else []}
+            return 204, None
+        started = []
+        ms.play(ms.Client(devices, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: started.append(1), wait=0)
+        self.assertEqual((started, seen["n"]), ([1], 3))
+
+    def test_play_without_the_device_says_how_to_get_it_and_leaves_mpv_alone(self):
+        api = FakeApi({"/me/player/devices": {"devices": []}})
+        stopped = []
+        with self.assertRaises(SystemExit) as e:
+            ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, wait=0, tries=2, before=lambda: stopped.append(1))
+        self.assertIn("spotifyd", str(e.exception))
+        self.assertEqual(stopped, [], "the music already playing keeps playing when Spotify can't")
+
+    def test_mpv_stops_right_before_spotify_plays(self):
+        order = []
+
+        def api(method, url, token=None, body=None, form=None):
+            order.append(method)
+            return (200, {"devices": [{"id": "d2", "name": "glyph"}]}) if method == "GET" else (204, None)
+        ms.play(ms.Client(api, lambda: "tok"), "glyph", {"uris": ["spotify:track:t1"]}, start=lambda: None, before=lambda: order.append("stop"))
+        self.assertEqual(order, ["GET", "stop", "PUT"])
+
+    def test_play_signed_out_never_stops_mpv(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "XDG_CONFIG_HOME": d, "XDG_CACHE_HOME": d, "PATH": d}
+            with open(os.path.join(d, "pkill"), "w") as f:
+                f.write(f"#!/bin/sh\necho called > {d}/pkill.log\n")
+            os.chmod(os.path.join(d, "pkill"), 0o755)
+            r = subprocess.run([sys.executable, str(SCRIPT), "play", "spotify:track:t1"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("not signed in", r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "pkill.log")))
+
+    def test_shuffle_is_set_after_playback_starts(self):
+        api = FakeApi({
+            "/me/player/devices": {"devices": [{"id": "d2", "name": "glyph"}]},
+            ("PUT", "/me/player/play?device_id=d2"): (204, None),
+            ("PUT", "/me/player/shuffle?state=true&device_id=d2"): (204, None),
+        })
+        ms.play(ms.Client(api, lambda: "tok"), "glyph", {"context_uri": "spotify:user:u1:collection"}, shuffle=True, start=lambda: None)
+        self.assertEqual([u for m, u, *_ in api.calls if m == "PUT"], [API + "/me/player/play?device_id=d2", API + "/me/player/shuffle?state=true&device_id=d2"])
+
+
+if __name__ == "__main__":
+    unittest.main()
