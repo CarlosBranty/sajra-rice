@@ -16,7 +16,7 @@
                                    repeat off|context|track, queue URI, skip N (to the N-th song
                                    in the queue): on Soloist here, else through the Web API
   musica-spotify queue             what plays next, as JSON
-  musica-spotify search WORDS...   songs, albums and playlists on all of Spotify (10 of each), as JSON
+  musica-spotify search WORDS...   artists, songs, albums and playlists on all of Spotify (10 of each), as JSON
   musica-spotify like URI | unlike URI
                                    save a song to Liked Songs or take it out (and the cached library with it)
   musica-spotify devices           your Spotify Connect devices, as JSON
@@ -693,10 +693,11 @@ def get_queue(api, limit=20):
 
 
 def search(api, words):
-    q = urllib.parse.urlencode({"q": words, "type": "track,album,playlist", "limit": 10})
+    q = urllib.parse.urlencode({"q": words, "type": "artist,track,album,playlist", "limit": 10})
     res = api.get("/search?" + q) or {}
     items = lambda k: [x for x in (res.get(k) or {}).get("items") or [] if x and x.get("uri")]
     return {
+        "artists": [{"uri": a["uri"], "name": a.get("name", ""), "sub": "", "art": art(a.get("images"))} for a in items("artists")],
         "tracks": [entry(t) for t in items("tracks") if playable(t)],
         "albums": [{"uri": a["uri"], "name": a.get("name", ""), "sub": names(a.get("artists")), "art": art(a.get("images"))} for a in items("albums")],
         "playlists": [{"uri": p["uri"], "name": p.get("name", ""), "sub": (p.get("owner") or {}).get("display_name", ""), "art": art(p.get("images"))} for p in items("playlists")],

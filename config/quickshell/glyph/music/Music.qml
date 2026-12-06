@@ -171,6 +171,8 @@ PanelWindow {
     readonly property var spFoundGroups: {
         if (!spFound || source !== "spotify" || !q.trim()) return [];
         const g = [];
+        // artists first: one plays as itself (its popular songs and on), like its page's play button
+        for (const r of spFound.artists ?? []) g.push({ key: "found\n" + r.uri, name: r.name, sub: "artist", art: r.art, tracks: [], dur: 0, ctx: r.uri, whole: true });
         if (spFound.tracks?.length) g.push({ key: "found\nsongs", name: "Songs on Spotify", sub: "", art: spFound.tracks[0].art, tracks: spFound.tracks, dur: 0 });
         for (const a of spFound.albums ?? []) g.push({ key: "found\n" + a.uri, name: a.name, sub: `album · ${a.sub}`, art: a.art, tracks: [], dur: 0, ctx: a.uri, whole: true });
         for (const p of spFound.playlists ?? []) g.push({ key: "found\n" + p.uri, name: p.name, sub: `playlist · ${p.sub}`, art: p.art, tracks: [], dur: 0, ctx: p.uri, whole: true });
@@ -342,8 +344,7 @@ PanelWindow {
     // searching Spotify too: say what came from all of Spotify, not only how many songs matched
     readonly property string foundLabel: {
         if (spSearchKey && !spFound) return "searching spotify…";
-        const a = spFound?.albums?.length ?? 0, p = spFound?.playlists?.length ?? 0;
-        return spFoundGroups.length ? `${count + a + p} found on spotify` : `${count} found`;
+        return spFoundGroups.length ? `${count + spFoundGroups.filter(g => g.whole).length} found on spotify` : `${count} found`;
     }
 
     function opened(g) {

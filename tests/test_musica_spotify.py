@@ -538,8 +538,9 @@ class Extras(unittest.TestCase):
         self.assertEqual(ms.get_queue(ms.Client(api, lambda: "tok")), [
             {"uri": "spotify:track:t2", "title": "Song 2", "artist": "Artist, Guest", "art": "https://i/300", "dur": 62}])
 
-    def test_search_finds_songs_albums_and_playlists_on_all_spotify(self):
-        api = FakeApi({"/search?q=lo+fi&type=track%2Calbum%2Cplaylist&limit=10": {
+    def test_search_finds_artists_songs_albums_and_playlists_on_all_spotify(self):
+        api = FakeApi({"/search?q=lo+fi&type=artist%2Ctrack%2Calbum%2Cplaylist&limit=10": {
+            "artists": {"items": [{"uri": "spotify:artist:r1", "name": "Lofi Band", "images": [{"url": "https://i/r1", "width": 320}]}, None]},
             "tracks": {"items": [track(7, album="a7")]},
             "albums": {"items": [{"uri": "spotify:album:a8", "name": "Eight", "artists": [{"name": "Band"}], "images": [{"url": "https://i/a8", "width": 300}]}]},
             "playlists": {"items": [None, {"uri": "spotify:playlist:p9", "name": "Nine", "owner": {"display_name": "DJ"}, "images": []}]},
@@ -549,6 +550,8 @@ class Extras(unittest.TestCase):
         self.assertEqual(r["tracks"][0]["albumUri"], "spotify:album:a7")
         self.assertEqual(r["albums"], [{"uri": "spotify:album:a8", "name": "Eight", "sub": "Band", "art": "https://i/a8"}])
         self.assertEqual(r["playlists"], [{"uri": "spotify:playlist:p9", "name": "Nine", "sub": "DJ", "art": ""}])
+        # artists you don't follow too: one plays as itself, like its page's play button
+        self.assertEqual(r["artists"], [{"uri": "spotify:artist:r1", "name": "Lofi Band", "sub": "", "art": "https://i/r1"}])
 
     def test_like_saves_to_the_library_and_puts_the_song_first_in_liked_songs(self):
         api = FakeApi({("PUT", "/me/library?uris=spotify%3Atrack%3At7"): (200, None), "/tracks/t7": track(7, album="a7")})
